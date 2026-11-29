@@ -14,7 +14,9 @@ setup() {
     # ssh: the first non-option argument is the target — the per-run config's
     # alias "r770-e2e-pve" is the hypervisor, anything else the guest. Knobs: TAKEN (a VMID the cluster has), PVE_NODE,
     # STORAGE_RC, KEY_RC, DESTROY_KEEPS, GUEST_RC, CI_RC, PLAN_RC, RUN_RC,
-    # VALIDATE_RC, FOREIGN_FS.
+    # VALIDATE_RC, FOREIGN_FS. The guest's media mount is a real directory,
+    # $S/media: what deploy streams, touches and tests there is on disk, so a
+    # test can run the bundle's own verifier over the pushed tree.
     stub ssh '
 echo "ssh $*" >> "$STUB_LOG"
 while [ $# -gt 0 ]; do case "$1" in -o|-F) shift 2 ;; -*) shift ;; *) break ;; esac; done
@@ -64,10 +66,11 @@ case "$cmd" in
                                               [ "${FOREIGN_FS:-0}" = 1 ] && { echo xfs; exit 0; }
                                               [ -f "$S/fs" ] || exit 2; echo ext4 ;;
     "sudo blkid -p -o value -s LABEL /dev/sdb") [ -f "$S/fs" ] && echo R770E2E ;;
-    "sudo test -e "*)                         [ -f "$S/pushed" ]; exit $? ;;
+    "sudo test -e /mnt/r770-media/"*)         [ -e "$S/media/${cmd#sudo test -e /mnt/r770-media/}" ]; exit $? ;;
     "sudo mkfs.ext4 "*)                       touch "$S/fs" ;;
-    "sudo tar -C /mnt/r770-media -xf -")      cat > "$S/bundle.tar" ;;
-    "sudo touch "*".r770-e2e-pushed")         touch "$S/pushed" ;;
+    "sudo tar -C /mnt/r770-media -xf -")      mkdir -p "$S/media"; tee "$S/bundle.tar" | tar -C "$S/media" -xf - ;;
+    "sudo touch /mnt/r770-media/"*)           touch "$S/media/${cmd#sudo touch /mnt/r770-media/}" ;;
+    "sudo rm -f /mnt/r770-media/"*)           rm -f "$S/media/${cmd#sudo rm -f /mnt/r770-media/}" ;;
     "sudo tee /etc/lab/install.conf >/dev/null") cat > "$S/install.conf" ;;
     "sudo cat /etc/lab/install.conf")         cat "$S/install.conf" ;;
     *"r770-install.sh plan "*)                exit "${PLAN_RC:-0}" ;;
@@ -409,10 +412,53 @@ changed() { grep -E 'pve qm (clone|set|start|stop|destroy) ' "$STUB_LOG"; }
 }
 
 @test "deploy is re-entrant: a pushed bundle is not pushed or formatted again" {
-    own_vm; touch "$S/fs" "$S/pushed"
+    own_vm
+    run e2e deploy "${DP[@]}"
+    [ "$status" -eq 0 ]
+    : > "$STUB_LOG"
     run e2e deploy "${DP[@]}"
     [ "$status" -eq 0 ]; [[ "$output" == *"already on the media"* ]]
     ! grep -qE 'mkfs|tar -C /mnt/r770-media -xf' "$STUB_LOG"
+}
+
+# The installer's plan runs the bundle's own verifier over the media, and that
+# verifier FAILs any file the manifest does not list. So the tree deploy leaves
+# on the media is put through the REAL verifier here, not the fixture's stub.
+real_verifier_bundle() {
+    local f
+    stage_manual "$BUNDLE"
+    rm "$BUNDLE/r770-bundle.sh" "$BUNDLE/MANIFEST.sha256"
+    cp "$BATS_TEST_DIRNAME/../staging/r770-bundle.sh" "$BUNDLE/"
+    for f in $(sed -n 's/^KIT_REQUIRED_FILES=(\(.*\))$/\1/p' "$BUNDLE/r770-bundle.sh"); do
+        mkdir -p "$BUNDLE/kit/$(dirname "$f")"; echo '#!/bin/sh' > "$BUNDLE/kit/$f"
+    done
+    kit_run "$BUNDLE/r770-bundle.sh" manifest "$BUNDLE"
+    kit_run "$BUNDLE/r770-bundle.sh" verify "$BUNDLE" --strict
+}
+
+@test "deploy leaves a bundle the real verifier still passes: the push marker is on the media, outside the bundle root" {
+    own_vm; real_verifier_bundle
+    run e2e deploy "${DP[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    run kit_run "$S/media/bundle-fixture/r770-bundle.sh" verify "$S/media/bundle-fixture" --strict
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" == *"no unmanifested files"* ]]
+    [ -e "$S/media/.r770-e2e-pushed-bundle-fixture" ]
+    [ -z "$(find "$S/media/bundle-fixture" -name '.r770-e2e-pushed*')" ]
+}
+
+@test "deploy onto media an earlier harness marked inside the bundle root: pushed again, the stray marker removed, the verifier passes" {
+    own_vm; real_verifier_bundle
+    touch "$S/fs"; mkdir -p "$S/media"; cp -a "$BUNDLE" "$S/media/"; touch "$S/media/bundle-fixture/.r770-e2e-pushed"
+    run kit_run "$S/media/bundle-fixture/r770-bundle.sh" verify "$S/media/bundle-fixture" --strict
+    [ "$status" -eq 1 ]; [[ "$output" == *".r770-e2e-pushed"* ]]
+    run e2e deploy "${DP[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    grep -q 'tar -C /mnt/r770-media -xf -' "$STUB_LOG"
+    [ -e "$S/media/.r770-e2e-pushed-bundle-fixture" ]
+    [ ! -e "$S/media/bundle-fixture/.r770-e2e-pushed" ]
+    run kit_run "$S/media/bundle-fixture/r770-bundle.sh" verify "$S/media/bundle-fixture" --strict
+    echo "$output"; [ "$status" -eq 0 ]
 }
 
 @test "deploy never formats a disk holding someone else's filesystem" {

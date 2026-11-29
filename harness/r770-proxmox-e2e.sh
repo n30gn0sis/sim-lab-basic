@@ -357,7 +357,7 @@ read_install_conf() {  # the operator's file, minus comments; BUNDLE/MEDIA/DEVIC
 }
 
 cmd_deploy() {
-    local b name kb dev size fsrc=0 fstype label inst rc
+    local b name kb dev size fsrc=0 fstype label inst rc pushed
     banner "deploy — the bundle onto VM $VMID's media disk, then the kit's installer"
     b=$(bundle_dir "$BUNDLE") || exit 1
     name=$(basename "$b")
@@ -366,6 +366,10 @@ cmd_deploy() {
     owned
     guest_init
     inst="$MEDIA_MNT/$name/kit/scripts/r770-install.sh"
+    # The push marker sits on the media BESIDE the bundle, never inside it: the
+    # bundle's verifier FAILs any file its manifest does not list, so a marker
+    # in the bundle root makes the installer's plan refuse the bundle.
+    pushed="$MEDIA_MNT/.r770-e2e-pushed-$name"
     if [ "$PLANNED" = "1" ]; then
         note "DRY-RUN: find the disk with serial $MEDIA_SERIAL (lsblk), mkfs.ext4 -L $MEDIA_LABEL it, stream $name onto it, remount it read-only at $MEDIA_MNT"
         note "DRY-RUN: write $GUEST_CONF (the operator's keys + BUNDLE=$MEDIA_MNT/$name MEDIA=$MEDIA_MNT DEVICE=<that disk>)"
@@ -386,8 +390,8 @@ cmd_deploy() {
     fstype=$(guest sudo blkid -p -o value -s TYPE "$dev" 2>/dev/null) || fsrc=$?
     label=""; [ -n "$fstype" ] && label=$(guest sudo blkid -p -o value -s LABEL "$dev" 2>/dev/null)
 
-    if guest sudo test -e "$MEDIA_MNT/$name/.r770-e2e-pushed" 2>/dev/null; then
-        pass "the bundle is already on the media (marker present) — not pushed again"
+    if guest sudo test -e "$pushed" 2>/dev/null; then
+        pass "the bundle is already on the media (marker $pushed present) — not pushed again"
     else
         if [ "$fstype" = "ext4" ] && [ "$label" = "$MEDIA_LABEL" ]; then
             note "$dev already carries $MEDIA_LABEL — pushing into it"
@@ -406,7 +410,9 @@ cmd_deploy() {
             tar -C "$(dirname "$b")" -cf - "$name" | guest "sudo tar -C $MEDIA_MNT -xf -" \
                 || die "pushing the bundle failed — rerun deploy; the copy restarts"
         fi
-        guest_run sudo touch "$MEDIA_MNT/$name/.r770-e2e-pushed" || die "cannot mark the push done"
+        # media an earlier version of this script pushed carries its marker inside the bundle root
+        guest_run sudo rm -f "$MEDIA_MNT/$name/.r770-e2e-pushed" || die "cannot remove the earlier in-bundle push marker"
+        guest_run sudo touch "$pushed" || die "cannot mark the push done"
         pass "bundle $name pushed onto $dev"
     fi
     guest_run sudo umount "$MEDIA_MNT" 2>/dev/null || true
