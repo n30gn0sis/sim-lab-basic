@@ -439,7 +439,7 @@ plan_horizon() {
     fi
     case "$1" in
         gns3)    m=$(pkg_missing python3-venv python3-pip-whl ubridge) ;;
-        malcolm) m=$(pkg_missing python3-ruamel.yaml python3-dotenv) ;;
+        malcolm) m=$(pkg_missing python3-ruamel.yaml python3-dotenv unzip) ;;
     esac
     [ -z "$m" ] || { printf 'load|package(s)%s — installed by the import steps (apt)' "$m"; return 0; }
     # malcolm's capture step (after unpack) requires ethtool once a physical port is named
