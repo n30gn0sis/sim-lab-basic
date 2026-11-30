@@ -129,6 +129,20 @@ STUB
     ! grep -q '^unzip' "$STUB_LOG"
 }
 
+@test "unpack refuses by name when the unzip package is not installed, before any work" {
+    # E2E rehearsal 2026-11-30: nothing installed unzip, and unpack found out at the
+    # call itself ("unzip: command not found"). setup's unzip stub stands in for the
+    # binary in every other test, so the refusal is judged on the package, as
+    # require_pkg does.
+    stub dpkg 'case "$*" in "-s unzip") exit 1;; *) exit 0;; esac'
+    run malcolm unpack --bundle "$BUNDLE"
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"package(s) not installed: unzip"* ]]
+    ! grep -q '^unzip' "$STUB_LOG"
+    [ ! -d "$ROOT/opt/malcolm" ]
+}
+
 @test "unpack unzips the one bundled installer into /opt/malcolm and is idempotent" {
     # the real docker_install.zip (measured on staging VM 9770, 2026-09-25) puts
     # install.py at its root, beside the stack tarball -- not under scripts/

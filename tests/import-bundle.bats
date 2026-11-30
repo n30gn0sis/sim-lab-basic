@@ -98,6 +98,26 @@ import() { kit_run "$SCRIPT" "$@"; }
     [[ "$output" == *"PASS  previous bundle present"* ]]
 }
 
+@test "preflight: every tool it promises 'a later stage' installs is in a package list a stage installs" {
+    # E2E rehearsal 2026-11-30: preflight promised unzip "from the bundle's apt/ by a
+    # later stage", no stage installed it, and Malcolm's unpack died on a host without it
+    unstub docker
+    run import preflight --bundle "$BUNDLE"
+    echo "$output"
+    local promised base dock t pkg list
+    promised=$(printf '%s\n' "$output" | sed -n 's/^WARN  tool not yet present: \([^ ]*\) .*/\1/p' | tr '\n' ' ')
+    [[ " $promised" == *" docker "* ]]
+    [[ " $promised" == *" unzip "* ]]
+    base=$(sed -n 's/^BASE_PKGS="\(.*\)"$/\1/p' "$SCRIPT")
+    dock=$(sed -n 's/^DOCKER_PKGS="\(.*\)"$/\1/p' "$SCRIPT")
+    for t in $promised; do
+        # the docker CLI is the docker stage's; every other promised tool is the apt stage's
+        case "$t" in docker) pkg=docker-ce-cli; list=$dock ;; *) pkg=$t; list=$base ;; esac
+        [[ " $list " == *" $pkg "* ]] || { echo "preflight promises $t, but no stage installs package $pkg"; return 1; }
+    done
+    grep -qE '^[[:space:]]+([a-z0-9.+-]+ )*unzip( |$)' staging/r770-offline-fetch.sh     # and the bundle's curated apt set carries it
+}
+
 # ── copy ────────────────────────────────────────────────────────────────────
 
 @test "copy lands the bundle under /srv/bundles, verifies the COPY, stamps, and is idempotent" {
