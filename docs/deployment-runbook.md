@@ -1011,6 +1011,23 @@ firewall rule on the bridge) is a later hardening step.
   holds a volume of that VMID.
 - `deploy` exits 2 on a first install, because `plan` reads READY WITH
   WARNINGS there (no Docker yet, no previous bundle). That is expected.
+- While the installer runs, `deploy` samples the guest's memory every
+  `--mem-every` seconds (default 60): `free -m`, the processes with the
+  largest RSS, `docker stats` and the kernel's out-of-memory lines. Each
+  answer, or `NO ANSWER`, is appended to
+  `r770-evidence/r770-proxmox-e2e-<V>-memory-<ts>.log` on the operator's
+  machine, so a guest that stops answering cannot take its record with it.
+  The first sample is taken as the installer starts.
+- Two abort triggers exist, and neither has a default: `--mem-floor <MiB>`
+  aborts the installer when a sample shows less available memory than that,
+  and `--abort-silent <N>` aborts it when the guest leaves N samples in a row
+  unanswered. Without them the run only records. An abort sends TERM to the
+  installer's session in the guest (a silent guest may not take it), FAILs
+  `deploy` and still pulls the evidence. Choose the floor from an earlier
+  run's memory log, not from a guess.
+- The clone's memory is the template's: it is set once, with
+  `harness/r770-proxmox-prep.sh template --memory <MiB>`, and this script
+  never changes it.
 - `verify` runs the installed bundle's `r770-validate.sh` on the areas host,
   network, portal and airgap. It takes the interfaces from the guest's
   `/etc/lab/install.conf`, writes its report to `/var/tmp/r770-e2e-verify`,
@@ -1019,7 +1036,9 @@ firewall rule on the bridge) is a later hardening step.
   but only of the clone **that invocation** made. It never removes an earlier
   run's leftover; that takes an explicit `teardown` naming its VMID.
   Unattended, it needs `--yes`, or the destroy gate would leave the clone
-  behind.
+  behind. When `deploy` fails after the installer started (a failed step, or
+  an abort), `all` still runs `verify` on the partial install before the
+  teardown; it skips `verify` only when the installer never started.
 - `teardown` destroys only the disks the clone's config references
   (`--destroy-unreferenced-disks 0`). A volume of that VMID still on the
   storage afterwards is reported as a WARN and left for you to judge. Guest evidence lands as `r770-proxmox-e2e-<V>-*.tar` in

@@ -14,6 +14,7 @@
 #                       [--boot-wait SECONDS]                      (GATED: clone)
 #   r770-proxmox-e2e.sh deploy    --pve H --vmid V --guest-ip CIDR --guest-user U
 #                       --bundle DIR --install-conf FILE --media-mnt PATH
+#                       [--mem-every SECS] [--mem-floor MIB] [--abort-silent N]
 #   r770-proxmox-e2e.sh verify    --pve H --vmid V --guest-ip CIDR --guest-user U
 #                       [--mgmt-peer IP]
 #   r770-proxmox-e2e.sh teardown  --pve H --vmid V                  (GATED: destroy)
@@ -56,6 +57,14 @@
 #   --media-mnt PATH   where the media is mounted in the guest
 #   --mgmt-peer IP     passed to r770-validate.sh's mgmt reachability check
 #   --boot-wait SECS   how long provision waits for ssh (default 600)
+#   --mem-every SECS   how often deploy samples the guest's memory while the
+#                      installer runs (default 60). Recording only
+#   --mem-floor MIB    abort the installer when a sample shows less available
+#                      memory than this. No default: without it nothing is
+#                      aborted on a number, whatever the samples say
+#   --abort-silent N   abort the installer when the guest leaves N samples in
+#                      a row unanswered (N x --mem-every seconds of silence).
+#                      No default either
 #   --yes / --non-interactive / --dry-run   as everywhere in the kit
 #
 #   0  done · 2  done with warnings · 1  refused or failed
@@ -70,6 +79,20 @@
 # gated `teardown`. Volumes no config references are reported, never deleted.
 # The media disk is found in the guest by the serial provision gave it.
 # Evidence from the guest is pulled back before anything is destroyed.
+#
+# Guest memory: while the installer runs, deploy asks the guest once per
+# --mem-every for free -m, the processes with the largest RSS, docker stats
+# and the kernel's out-of-memory lines, in one short ssh, and appends each
+# answer (or NO ANSWER) to r770-evidence/r770-proxmox-e2e-<vmid>-memory-<ts>.log
+# on THIS machine: a guest that stops answering cannot take its own record
+# with it. The first sample is taken as the installer starts, so Malcolm's
+# start is always inside the record. The two abort triggers are the
+# operator's and have no default. An abort TERMs the installer's session in
+# the guest (best effort: a silent guest may not take it), FAILs deploy and
+# still pulls the evidence. `all` then still runs verify, on the partial
+# install, whenever the installer had started, and always tears down.
+# The clone's memory size is not set here: it is the template's, given to
+# harness/r770-proxmox-prep.sh template --memory MIB.
 #
 # ssh: every run writes its own ssh config, r770-evidence/r770-proxmox-e2e-
 # <pve>-<vmid>.ssh_config, from the arguments alone, and every ssh call goes
@@ -94,6 +117,10 @@ PVE=""; PVE_USER=""; IDENTITY=""; NODE=""; TEMPLATE=""; VMID=""; STORAGE=""; BRI
 NAMESERVER=""; SEARCHDOMAIN=""
 GUEST_USER=""; SSHKEYS=""; MEDIA_SIZE=""; BUNDLE=""; INSTALL_CONF=""; MEDIA_MNT=""
 MGMT_PEER=""; BOOT_WAIT=600; RUN_ID=""; GUEST=""
+MEM_EVERY=60                    # seconds between memory samples: recording only
+# The two abort triggers are the operator's: empty means that trigger is off.
+MEM_FLOOR=""
+ABORT_SILENT=""
 TAG="r770-e2e"
 MEDIA_SERIAL="r770e2emedia"     # the media disk's serial: how the guest finds it
 MEDIA_SLOT="scsi9"              # the clone's media disk slot; refused if the template uses it
@@ -131,6 +158,9 @@ ssh_config() { printf '%s/r770-proxmox-e2e-%s-%s.ssh_config' "$STATE_DIR" "$PVE"
 guest_init() { GUEST="${GUEST_USER}@${GUEST_IP%/*}"; }
 guest()     { ssh -F "$SSHCFG" "$GUEST" "$@"; }
 guest_run() { run ssh -F "$SSHCFG" "$GUEST" "$@"; }
+# guest_quick — a guest call that gives up instead of hanging on a guest that
+# no longer answers (the memory sampler and the stop it sends on an abort)
+guest_quick() { ssh -F "$SSHCFG" -o ConnectTimeout=15 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "$GUEST" "$@"; }
 td_hint() { printf 'teardown --pve %s --pve-user %s --identity %s --vmid %s' "$PVE" "$PVE_USER" "$IDENTITY" "$VMID"; }
 # write_ssh_config — this run's ssh config, rewritten from the arguments every
 # run (a file left on disk is never trusted). Written under --dry-run too: the
@@ -144,6 +174,9 @@ write_ssh_config() {
     fi
 }
 marker() { printf '%s/r770-proxmox-e2e-%s-%s.run' "$STATE_DIR" "$PVE" "$VMID"; }
+# installing — written as the installer starts: from then on a failed deploy
+# has left a PARTIAL install, which `all` still verifies before tearing down
+installing() { printf '%s.installing' "$(marker)"; }
 
 # ── ownership ───────────────────────────────────────────────────────────────
 # owned — 0 when VM $VMID is the one this machine's provision created: the
@@ -284,6 +317,7 @@ cmd_provision() {
         # still recognisably ours. Line 2: the storage, for teardown's leftover check.
         printf '%s\n%s\n' "$RUN_ID" "$STORAGE" > "$(marker)"
         rm -f "$(known_hosts)"                  # a new clone has a new host key on the same address
+        rm -f "$(installing)"                   # and no installer has run on it
     fi
     pve_run qm clone "$TEMPLATE" "$VMID" --full 1 --name "r770-e2e-$VMID" \
         --description "r770-e2e-run=$RUN_ID" --storage "$STORAGE" \
@@ -339,6 +373,73 @@ collect() {
     fi
 }
 
+# ── guest memory, sampled while the installer runs ──────────────────────────
+# One ssh per sample. MEMAVAIL_KB= is the line --mem-floor is judged on; the
+# rest is the record: who holds the memory, and whether the kernel killed for it.
+read -r -d '' SAMPLE_CMD <<'EOS' || true
+echo "MEMAVAIL_KB=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)"; free -m; ps -eo rss,pid,comm --sort=-rss | head -15; sudo -n timeout 20 docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.MemPerc}}' 2>/dev/null; sudo -n dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -5; true
+EOS
+# The installer's whole session, found by its command line ([l]: the pattern
+# must not match the shell that carries it).
+read -r -d '' STOP_CMD <<'EOS' || true
+p=$(pgrep -o -f 'r770-instal[l]\.sh run') && s=$(ps -o sid= -p "$p" | tr -d ' ') && sudo -n pkill -TERM -s "$s"
+EOS
+MEMLOG=""; SAMPLES=0; UNANSWERED=0; SILENT_RUN=0; ABORT_WHY=""
+# mem_sample — append one sample to $MEMLOG; set ABORT_WHY when a trigger the
+# operator armed fires. An unanswered sample is recorded as such, never guessed.
+mem_sample() {
+    local out rc=0 kb mib
+    SAMPLES=$((SAMPLES + 1))
+    printf '== sample %s %s ==\n' "$SAMPLES" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$MEMLOG"
+    out=$(guest_quick "$SAMPLE_CMD" 2>/dev/null) || rc=$?
+    if [ "$rc" != "0" ]; then
+        UNANSWERED=$((UNANSWERED + 1)); SILENT_RUN=$((SILENT_RUN + 1))
+        printf 'NO ANSWER (ssh exit %s)\n' "$rc" >> "$MEMLOG"
+        if [ -n "$ABORT_SILENT" ] && [ "$SILENT_RUN" -ge "$ABORT_SILENT" ]; then
+            ABORT_WHY="the guest left $SILENT_RUN samples in a row unanswered (--abort-silent $ABORT_SILENT)"
+        fi
+        return 0
+    fi
+    SILENT_RUN=0
+    printf '%s\n' "$out" >> "$MEMLOG"
+    kb=$(printf '%s\n' "$out" | sed -n 's/^MEMAVAIL_KB=\([0-9][0-9]*\)$/\1/p' | head -1)
+    if [ -z "$kb" ]; then printf 'MemAvailable not readable in this sample\n' >> "$MEMLOG"; return 0; fi
+    mib=$((kb / 1024))
+    if [ -n "$MEM_FLOOR" ] && [ "$mib" -lt "$MEM_FLOOR" ]; then
+        ABORT_WHY="the guest has $mib MiB available, under the floor (--mem-floor $MEM_FLOOR)"
+    fi
+}
+# run_installer <installer> — the installer over ssh, sampled until it ends.
+# Returns the installer's exit; on an abort ABORT_WHY says why and the exit is 1.
+run_installer() {
+    local inst=$1 pid i rc=0
+    mkdir -p "$STATE_DIR"
+    MEMLOG="$STATE_DIR/r770-proxmox-e2e-$VMID-memory-$(date +%Y%m%d-%H%M%S).log"
+    : > "$MEMLOG"; : > "$(installing)"
+    printf '+'; printf ' %q' ssh -F "$SSHCFG" "$GUEST" sudo env "KIT_EVIDENCE_DIR=$GUEST_EVIDENCE" "$inst" run --yes --conf "$GUEST_CONF"; printf '\n'
+    guest sudo env "KIT_EVIDENCE_DIR=$GUEST_EVIDENCE" "$inst" run --yes --conf "$GUEST_CONF" &
+    pid=$!
+    while :; do
+        mem_sample
+        [ -z "$ABORT_WHY" ] || break
+        i=0
+        while [ "$i" -lt "$MEM_EVERY" ] && kill -0 "$pid" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+        kill -0 "$pid" 2>/dev/null || break
+    done
+    if [ -n "$ABORT_WHY" ]; then
+        printf 'ABORT: %s\n' "$ABORT_WHY" >> "$MEMLOG"
+        if guest_quick "$STOP_CMD" >/dev/null 2>&1; then
+            note "the installer's session in the guest was sent TERM"
+        else
+            note "the stop did not reach the installer in the guest (no answer, or it had already ended) — teardown destroys the clone either way"
+        fi
+        kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        return 1
+    fi
+    wait "$pid" || rc=$?
+    return "$rc"
+}
+
 CONF_BODY=""
 read_install_conf() {  # the operator's file, minus comments; BUNDLE/MEDIA/DEVICE must be empty
     local line key val
@@ -374,6 +475,7 @@ cmd_deploy() {
         note "DRY-RUN: find the disk with serial $MEDIA_SERIAL (lsblk), mkfs.ext4 -L $MEDIA_LABEL it, stream $name onto it, remount it read-only at $MEDIA_MNT"
         note "DRY-RUN: write $GUEST_CONF (the operator's keys + BUNDLE=$MEDIA_MNT/$name MEDIA=$MEDIA_MNT DEVICE=<that disk>)"
         note "DRY-RUN: sudo $inst plan, then sudo $inst run --yes; pull $GUEST_EVIDENCE back"
+        note "DRY-RUN: while the installer runs, the guest's memory would be sampled every ${MEM_EVERY}s (abort under: ${MEM_FLOOR:-no floor given} MiB; after: ${ABORT_SILENT:-no limit given} unanswered samples)"
         footer "deploy"
     fi
 
@@ -430,6 +532,7 @@ cmd_deploy() {
     rc=0; guest_run sudo env "KIT_EVIDENCE_DIR=$GUEST_EVIDENCE" "$inst" plan --conf "$GUEST_CONF" --non-interactive || rc=$?
     if [ "$DRY" = "1" ]; then
         guest_run sudo env "KIT_EVIDENCE_DIR=$GUEST_EVIDENCE" "$inst" run --yes --conf "$GUEST_CONF"
+        note "DRY-RUN: while the installer runs, the guest's memory would be sampled every ${MEM_EVERY}s (abort under: ${MEM_FLOOR:-no floor given} MiB; after: ${ABORT_SILENT:-no limit given} unanswered samples)"
         collect deploy "$GUEST_EVIDENCE"; footer "deploy"
     fi
     case "$rc" in
@@ -437,12 +540,17 @@ cmd_deploy() {
         2) warn "installer plan: READY WITH WARNINGS — expected on a first install (no Docker yet, no previous bundle)" ;;
         *) fail "installer plan refused (exit $rc) — nothing was installed"; collect deploy "$GUEST_EVIDENCE"; footer "deploy" ;;
     esac
-    rc=0; guest_run sudo env "KIT_EVIDENCE_DIR=$GUEST_EVIDENCE" "$inst" run --yes --conf "$GUEST_CONF" || rc=$?
-    case "$rc" in
-        0) pass "installer run: INSTALLED" ;;
-        2) warn "installer run finished with warnings — never INSTALLED; read its summary" ;;
-        *) fail "installer run stopped (exit $rc) — its summary names the step; rerun in the guest with --from <step>" ;;
-    esac
+    rc=0; run_installer "$inst" || rc=$?
+    note "guest memory log: $MEMLOG ($SAMPLES sample(s), $UNANSWERED unanswered)"
+    if [ -n "$ABORT_WHY" ]; then
+        fail "installer run aborted: $ABORT_WHY — the install is partial; the memory log says what held the memory"
+    else
+        case "$rc" in
+            0) pass "installer run: INSTALLED" ;;
+            2) warn "installer run finished with warnings — never INSTALLED; read its summary" ;;
+            *) fail "installer run stopped (exit $rc) — its summary names the step; rerun in the guest with --from <step>" ;;
+        esac
+    fi
     collect deploy "$GUEST_EVIDENCE"
     footer "deploy"
 }
@@ -536,7 +644,7 @@ cmd_teardown() {
                 else pass "storage $storage holds no volume of VMID $VMID"; fi
             fi
         fi
-        rm -f "$(marker)" "$(known_hosts)" "$SSHCFG"
+        rm -f "$(marker)" "$(installing)" "$(known_hosts)" "$SSHCFG"
     fi
     footer "teardown"
 }
@@ -578,7 +686,12 @@ cmd_all() {
     trap 'echo; echo "interrupted — tearing VM $VMID down before exiting"; all_teardown; exit 1' INT TERM
     rc=0; phase provision || rc=$?
     if [ "$rc" != "1" ]; then rc=0; phase deploy || rc=$?; else skip "phase deploy: provision did not finish"; fi
-    if [ "$rc" != "1" ]; then phase verify || true; else skip "phase verify: deploy did not finish"; fi
+    if [ "$rc" != "1" ]; then phase verify || true
+    elif [ -e "$(installing)" ]; then
+        # the installer had started: what it left is a partial install, and it is still judged
+        note "deploy failed after the installer started — verify runs on the partial install"
+        phase verify || true
+    else skip "phase verify: deploy did not finish"; fi
     all_teardown
     footer "all"
 }
@@ -607,6 +720,9 @@ while [ $# -gt 0 ]; do
         --media-mnt)      MEDIA_MNT="${2:-}"; shift ;;
         --mgmt-peer)      MGMT_PEER="${2:-}"; shift ;;
         --boot-wait)      BOOT_WAIT="${2:-}"; shift ;;
+        --mem-every)      MEM_EVERY="${2:-}"; [ -n "$MEM_EVERY" ] || MEM_EVERY=0; shift ;;
+        --mem-floor)      MEM_FLOOR="${2:-}"; [ -n "$MEM_FLOOR" ] || MEM_FLOOR=0; shift ;;
+        --abort-silent)   ABORT_SILENT="${2:-}"; [ -n "$ABORT_SILENT" ] || ABORT_SILENT=0; shift ;;
         -*)               common_flag "$1" || die "unknown option: $1 (try --help)" ;;
         *)                die "unexpected argument: $1 (try --help)" ;;
     esac
@@ -634,6 +750,9 @@ valid --sshkeys "$SSHKEYS" '^/[A-Za-z0-9._/-]+$'
 valid --media-size "$MEDIA_SIZE" '^[1-9][0-9]{0,4}$'
 valid --media-mnt "$MEDIA_MNT" '^/[A-Za-z0-9._/-]+$'
 valid --boot-wait "$BOOT_WAIT" '^[0-9]+$'
+valid --mem-every "$MEM_EVERY" '^[1-9][0-9]{0,3}$'
+valid --mem-floor "$MEM_FLOOR" '^[1-9][0-9]{0,6}$'
+valid --abort-silent "$ABORT_SILENT" '^[1-9][0-9]{0,2}$'
 [ -n "$TEMPLATE" ] && [ "$TEMPLATE" = "$VMID" ] && die "--vmid and --template-vmid are the same — the template is never a clone target"
 case "$SUB" in provision|deploy|verify|teardown|all) ;; *) die "unknown subcommand: $SUB (try --help)" ;; esac
 need_arg --pve "$PVE"; need_arg --pve-user "$PVE_USER"; need_arg --identity "$IDENTITY"; need_arg --vmid "$VMID"

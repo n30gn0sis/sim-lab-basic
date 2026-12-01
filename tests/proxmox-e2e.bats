@@ -14,7 +14,8 @@ setup() {
     # ssh: the first non-option argument is the target — the per-run config's
     # alias "r770-e2e-pve" is the hypervisor, anything else the guest. Knobs: TAKEN (a VMID the cluster has), PVE_NODE,
     # STORAGE_RC, KEY_RC, DESTROY_KEEPS, GUEST_RC, CI_RC, PLAN_RC, RUN_RC,
-    # VALIDATE_RC, FOREIGN_FS. The guest's media mount is a real directory,
+    # VALIDATE_RC, FOREIGN_FS, RUN_HOLD, RELEASE_AT, SAMPLE_RC, MEMAVAIL_KB.
+    # The guest's media mount is a real directory,
     # $S/media: what deploy streams, touches and tests there is on disk, so a
     # test can run the bundle's own verifier over the pushed tree.
     stub ssh '
@@ -73,8 +74,20 @@ case "$cmd" in
     "sudo rm -f /mnt/r770-media/"*)           rm -f "$S/media/${cmd#sudo rm -f /mnt/r770-media/}" ;;
     "sudo tee /etc/lab/install.conf >/dev/null") cat > "$S/install.conf" ;;
     "sudo cat /etc/lab/install.conf")         cat "$S/install.conf" ;;
+    *MEMAVAIL_KB=*)                           # one memory sample; the RELEASE_AT-th lets a held installer finish
+                                              n=$(( $(cat "$S/samples" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$S/samples"
+                                              [ "$n" -lt "${RELEASE_AT:-1}" ] || touch "$S/release"
+                                              [ "${SAMPLE_RC:-0}" = 0 ] || exit "$SAMPLE_RC"
+                                              echo "MEMAVAIL_KB=${MEMAVAIL_KB:-8388608}"
+                                              echo "Mem: 15991 7000 8991"; echo "4194304 123 java"
+                                              echo "opensearch-1 6GiB / 16GiB 37.50%"; echo "Out of memory: Killed process 77 (java)" ;;
+    *"pkill "*)                               touch "$S/killed" ;;
     *"r770-install.sh plan "*)                exit "${PLAN_RC:-0}" ;;
-    *"r770-install.sh run --yes "*)           exit "${RUN_RC:-0}" ;;
+    *"r770-install.sh run --yes "*)           # RUN_HOLD=1: the installer stays up until a sample releases it (or it is killed)
+                                              if [ "${RUN_HOLD:-0}" = 1 ]; then
+                                                  n=0; while [ ! -e "$S/release" ]; do n=$((n + 1)); [ "$n" -lt 3000000 ] || exit 97; done
+                                              fi
+                                              exit "${RUN_RC:-0}" ;;
     *"r770-validate.sh --help")               echo "--mgmt-if IF"; [ "${OLD_VALIDATE:-0}" = 1 ] || echo "--mgmt-peer IP" ;;
     *"r770-validate.sh "*)                    exit "${VALIDATE_RC:-0}" ;;
     "sudo find /var/tmp/r770-e2e-verify -name *.md") [ "${NO_REPORT:-0}" = 1 ] || echo /var/tmp/r770-e2e-evidence/verify/validation-x.md ;;
@@ -531,12 +544,114 @@ real_verifier_bundle() {
     [ ! -e "$S/vm.conf" ]; [ ! -e "$MARKER" ]
 }
 
-@test "all tears the clone down even when deploy fails, and verify is skipped" {
-    RUN_RC=1 run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media
+@test "all tears the clone down even when deploy fails; verify is skipped when the installer never started" {
+    PLAN_RC=1 run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media
     echo "$output"; [ "$status" -eq 1 ]
     [[ "$output" == *"FAIL  phase deploy"* && "$output" == *"SKIP  phase verify"* && "$output" == *"PASS  phase teardown"* ]]
+    ! grep -q 'r770-validate.sh' "$STUB_LOG"
     grep -q 'pve qm destroy 9771 --purge 1' "$STUB_LOG"
     [ ! -e "$S/vm.conf" ]
+}
+
+@test "all: an installer that started and then failed is still verified, as a partial install, before teardown" {
+    RUN_RC=1 run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  phase deploy"* && "$output" == *"partial install"* && "$output" == *"PASS  phase teardown"* ]]
+    [[ "$output" != *"SKIP  phase verify"* ]]
+    seq=$(grep -oE 'r770-install.sh run|r770-validate.sh --area|qm destroy' "$STUB_LOG" | tr '\n' ' ')
+    [ "$seq" = "r770-install.sh run r770-validate.sh --area qm destroy " ]
+    [ ! -e "$S/vm.conf" ]; [ -z "$(ls "$KIT_EVIDENCE_DIR" | grep -F '.installing' || true)" ]
+}
+
+# ── guest memory: sampled while the installer runs, and the two abort triggers ─
+
+memlog() { ls "$KIT_EVIDENCE_DIR"/r770-proxmox-e2e-9771-memory-*.log; }
+
+@test "deploy samples the guest's memory while the installer runs: free, top RSS, docker stats, OOM lines, into the evidence" {
+    own_vm
+    RUN_HOLD=1 RELEASE_AT=3 run e2e deploy "${DP[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" == *"PASS  installer run: INSTALLED"* && "$output" == *"guest memory log: "* ]]
+    log=$(memlog); [ -f "$log" ]
+    [ "$(grep -c '^== sample ' "$log")" -ge 3 ]
+    grep -q '^MEMAVAIL_KB=8388608' "$log"; grep -q '^Mem: ' "$log"; grep -q 'java' "$log"
+    grep -q 'opensearch-1' "$log"; grep -q 'Out of memory' "$log"
+    # the sample asks the guest for all four, in one ssh
+    s=$(grep 'MEMAVAIL_KB=' "$STUB_LOG" | head -1)
+    [[ "$s" == *"free -m"* && "$s" == *"--sort=-rss"* && "$s" == *"docker stats --no-stream"* && "$s" == *"dmesg"* ]]
+    # no floor, no silence limit given: nothing is aborted, whatever the numbers say
+    ! grep -q 'pkill' "$STUB_LOG"
+}
+
+@test "without --mem-floor a starving guest is recorded, never aborted: no floor is assumed" {
+    own_vm
+    MEMAVAIL_KB=1024 RUN_HOLD=1 RELEASE_AT=3 run e2e deploy "${DP[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" != *"aborted"* ]]; ! grep -q 'pkill' "$STUB_LOG"
+    grep -q '^MEMAVAIL_KB=1024' "$(memlog)"
+}
+
+@test "--mem-floor: available memory under the operator's floor aborts the installer, FAILs deploy and still pulls the evidence" {
+    own_vm
+    MEMAVAIL_KB=102400 RUN_HOLD=1 RELEASE_AT=999 run e2e deploy "${DP[@]}" --mem-floor 512
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  installer run aborted"*"100 MiB"*"--mem-floor 512"* ]]
+    grep -q 'pkill' "$STUB_LOG"; [ -e "$S/killed" ]
+    grep -q 'sudo tar -C /var/tmp -cf - r770-e2e-evidence' "$STUB_LOG"
+    grep -q 'ABORT' "$(memlog)"
+    # above the floor nothing is aborted
+    rm -f "$S/samples" "$S/release" "$S/killed"; : > "$STUB_LOG"
+    MEMAVAIL_KB=1048576 RUN_HOLD=1 RELEASE_AT=3 run e2e deploy "${DP[@]}" --mem-floor 512
+    echo "$output"; [ "$status" -eq 0 ]; ! grep -q 'pkill' "$STUB_LOG"
+}
+
+@test "--abort-silent N: a guest that leaves N samples in a row unanswered aborts the installer; fewer do not" {
+    own_vm
+    SAMPLE_RC=255 RUN_HOLD=1 RELEASE_AT=999 run e2e deploy "${DP[@]}" --abort-silent 3
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  installer run aborted"*"3 samples in a row"*"--abort-silent 3"* ]]
+    [ "$(cat "$S/samples")" -eq 3 ]
+    [ "$(grep -c 'NO ANSWER' "$(memlog)")" -eq 3 ]
+    # the stop is still attempted, and an unanswered stop is said, not hidden
+    grep -q 'pkill' "$STUB_LOG"
+    # without the flag, silence is recorded and nothing is aborted
+    rm -f "$S/samples" "$S/release" "$S/killed" "$KIT_EVIDENCE_DIR"/r770-proxmox-e2e-9771-memory-*.log; : > "$STUB_LOG"
+    SAMPLE_RC=255 RUN_HOLD=1 RELEASE_AT=4 run e2e deploy "${DP[@]}"
+    echo "$output"; [ "$status" -eq 0 ]; ! grep -q 'pkill' "$STUB_LOG"
+    [ "$(grep -c 'NO ANSWER' "$(memlog)")" -ge 4 ]
+}
+
+@test "all: an installer aborted under the floor still gets verify on the partial install, then teardown" {
+    MEMAVAIL_KB=102400 RUN_HOLD=1 RELEASE_AT=999 run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media --mem-floor 512
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  installer run aborted"* && "$output" == *"FAIL  phase deploy"* && "$output" == *"PASS  phase teardown"* ]]
+    [[ "$output" != *"SKIP  phase verify"* ]]
+    seq=$(grep -oE 'pkill|r770-validate.sh --area|qm destroy' "$STUB_LOG" | tr '\n' ' ')
+    [ "$seq" = "pkill r770-validate.sh --area qm destroy " ]
+    [ ! -e "$S/vm.conf" ]
+}
+
+@test "the memory arguments are the operator's: malformed values are refused before any ssh, and none has an abort default" {
+    own_vm
+    run e2e deploy "${DP[@]}" --mem-floor lots
+    [ "$status" -eq 1 ]; [[ "$output" == *"--mem-floor"* ]]
+    run e2e deploy "${DP[@]}" --abort-silent 0
+    [ "$status" -eq 1 ]; [[ "$output" == *"--abort-silent"* ]]
+    run e2e deploy "${DP[@]}" --mem-every 0
+    [ "$status" -eq 1 ]; [[ "$output" == *"--mem-every"* ]]
+    ! grep -q '^ssh' "$STUB_LOG"
+    run e2e --help
+    [[ "$output" == *"--mem-floor MIB"* && "$output" == *"--abort-silent N"* && "$output" == *"--mem-every SECS"* ]]
+    # no floor and no silence limit is set anywhere in the script unless the operator gives one
+    grep -qE '^MEM_FLOOR=""' "$SCRIPT"; grep -qE '^ABORT_SILENT=""' "$SCRIPT"
+}
+
+@test "deploy --dry-run names the sampling and starts no installer and no sample" {
+    own_vm
+    run e2e deploy "${DP[@]}" --dry-run --mem-floor 512
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" == *"DRY-RUN"*"memory"* ]]
+    ! grep -q 'MEMAVAIL_KB=' "$STUB_LOG"; ! grep -q 'pkill' "$STUB_LOG"
 }
 
 @test "all tears the clone down when provision fails after the clone (a NIC on a physical bridge)" {
