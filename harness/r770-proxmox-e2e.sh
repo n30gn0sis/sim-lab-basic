@@ -71,6 +71,17 @@
 #                      a row unanswered: ended by --mem-timeout or refused
 #                      by ssh. At most N x (--mem-every + --mem-timeout)
 #                      seconds of silence. No default either
+#   --installer-env NAME=VALUE
+#                      add NAME=VALUE to the environment the guest's installer
+#                      (plan and run) is started with. Only MALCOLM_OS_MEM_G
+#                      (OpenSearch heap, whole GiB) and MALCOLM_LS_MEM_M
+#                      (Logstash heap, whole MiB) are accepted, each at most
+#                      once; give the option once per name. A test-host aid,
+#                      for a clone too small for the heaps the kit computes.
+#                      A pass with capped heaps
+#                      does not prove the R770's own heap sizing.
+#                      Without it the installer's environment is unchanged
+#                      and the kit sizes the heaps itself
 #   --yes / --non-interactive / --dry-run   as everywhere in the kit
 #
 #   0  done · 2  done with warnings · 1  refused or failed
@@ -141,6 +152,8 @@ PVE_ALIAS="r770-e2e-pve"       # the hypervisor's Host in the per-run ssh config
 GUEST_EVIDENCE="/var/tmp/r770-e2e-evidence"
 VERIFY_OUT="/var/tmp/r770-e2e-verify"        # r770-validate.sh --out, as agreed for #2
 GUEST_CONF="/etc/lab/install.conf"
+INSTALLER_ENV_ARGS=()           # --installer-env, as given; checked by installer_env_check
+INSTALLER_ENV=("KIT_EVIDENCE_DIR=$GUEST_EVIDENCE")   # what the guest's installer is started with
 PLANNED=0                       # all --dry-run: the VM is never created, so nothing of it is read
 STATE_DIR="${KIT_EVIDENCE_DIR:-$PWD/r770-evidence}"
 usage() { usage_from_header 3; exit 0; }
@@ -443,6 +456,29 @@ triggers_said() {
     [ -z "$ABORT_SILENT" ] || n="abort after $ABORT_SILENT samples in a row unanswered"
     printf '%s; %s' "$f" "$n"
 }
+# installer_env_check — --installer-env NAME=VALUE, as given, into INSTALLER_ENV.
+# The two names and the digits-only value are the shell-safety guarantee for
+# what this adds to the remote `sudo env` line: nothing else gets through.
+installer_env_check() {
+    local a n v seen=" "
+    for a in ${INSTALLER_ENV_ARGS[@]+"${INSTALLER_ENV_ARGS[@]}"}; do
+        [[ "$a" =~ ^([^=[:space:]]+)=(.*)$ ]] || die "--installer-env '$a' is not NAME=VALUE (e.g. --installer-env MALCOLM_OS_MEM_G=2)"
+        n=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
+        case "$n" in
+            MALCOLM_OS_MEM_G|MALCOLM_LS_MEM_M) ;;
+            *) die "--installer-env '$n' is refused: only MALCOLM_OS_MEM_G and MALCOLM_LS_MEM_M may be passed to the installer" ;;
+        esac
+        [[ "$v" =~ ^[1-9][0-9]{0,4}$ ]] || die "--installer-env $n '$v' is not acceptable (expected a whole number, 1 to 99999, no unit)"
+        case "$seen" in *" $n "*) die "--installer-env $n is given twice — give each name once" ;; esac
+        seen+="$n "
+        INSTALLER_ENV+=("$n=$v")
+    done
+}
+# installer_env_said — the transcript's record of what --installer-env passed; silent without it
+installer_env_said() {
+    [ "${#INSTALLER_ENV[@]}" -gt 1 ] || return 0
+    note "installer environment (--installer-env): ${INSTALLER_ENV[*]:1} — a test-host aid: a pass with these caps does not prove the R770's own heap sizing"
+}
 # run_installer <installer> — the installer over ssh, sampled until it ends.
 # Returns the installer's exit; on an abort ABORT_WHY says why and the exit is 1.
 run_installer() {
@@ -450,10 +486,10 @@ run_installer() {
     mkdir -p "$STATE_DIR"
     MEMLOG="$STATE_DIR/r770-proxmox-e2e-$VMID-memory-$(date +%Y%m%d-%H%M%S).log"
     : > "$MEMLOG"; : > "$(installing)"
-    printf '+'; printf ' %q' ssh -F "$SSHCFG" "$GUEST" sudo env "KIT_EVIDENCE_DIR=$GUEST_EVIDENCE" "$inst" run --yes --conf "$GUEST_CONF"; printf '\n'
+    printf '+'; printf ' %q' ssh -F "$SSHCFG" "$GUEST" sudo env "${INSTALLER_ENV[@]}" "$inst" run --yes --conf "$GUEST_CONF"; printf '\n'
     # ssh itself is the background job, not a function around it: $! must be
     # the ssh, or an abort would end a wrapper and leave the ssh connected.
-    ssh -F "$SSHCFG" "$GUEST" sudo env "KIT_EVIDENCE_DIR=$GUEST_EVIDENCE" "$inst" run --yes --conf "$GUEST_CONF" &
+    ssh -F "$SSHCFG" "$GUEST" sudo env "${INSTALLER_ENV[@]}" "$inst" run --yes --conf "$GUEST_CONF" &
     pid=$!
     # A background job does not get the terminal's Ctrl-C, so an interrupted
     # deploy ends the installer's ssh itself.
@@ -505,6 +541,7 @@ cmd_deploy() {
     name=$(basename "$b")
     read_install_conf
     pass "bundle $name and install.conf read"
+    installer_env_said
     owned
     guest_init
     inst="$MEDIA_MNT/$name/kit/scripts/r770-install.sh"
@@ -570,9 +607,9 @@ cmd_deploy() {
         pass "$GUEST_CONF written (BUNDLE, MEDIA, DEVICE from the clone)"
     fi
 
-    rc=0; guest_run sudo env "KIT_EVIDENCE_DIR=$GUEST_EVIDENCE" "$inst" plan --conf "$GUEST_CONF" --non-interactive || rc=$?
+    rc=0; guest_run sudo env "${INSTALLER_ENV[@]}" "$inst" plan --conf "$GUEST_CONF" --non-interactive || rc=$?
     if [ "$DRY" = "1" ]; then
-        guest_run sudo env "KIT_EVIDENCE_DIR=$GUEST_EVIDENCE" "$inst" run --yes --conf "$GUEST_CONF"
+        guest_run sudo env "${INSTALLER_ENV[@]}" "$inst" run --yes --conf "$GUEST_CONF"
         note "DRY-RUN: while the installer runs, the guest's memory would be sampled every ${MEM_EVERY}s, each sample ended after ${MEM_TIMEOUT}s ($(triggers_said))"
         collect deploy "$GUEST_EVIDENCE"; footer "deploy"
     fi
@@ -769,6 +806,7 @@ while [ $# -gt 0 ]; do
         --mem-timeout)    MEM_TIMEOUT="${2:-}"; [ -n "$MEM_TIMEOUT" ] || MEM_TIMEOUT=0; shift ;;
         --mem-floor)      MEM_FLOOR="${2:-}"; [ -n "$MEM_FLOOR" ] || MEM_FLOOR=0; shift ;;
         --abort-silent)   ABORT_SILENT="${2:-}"; [ -n "$ABORT_SILENT" ] || ABORT_SILENT=0; shift ;;
+        --installer-env)  INSTALLER_ENV_ARGS+=("${2:-}"); shift ;;
         -*)               common_flag "$1" || die "unknown option: $1 (try --help)" ;;
         *)                die "unexpected argument: $1 (try --help)" ;;
     esac
@@ -800,6 +838,7 @@ valid --mem-every "$MEM_EVERY" '^[1-9][0-9]{0,3}$'
 valid --mem-timeout "$MEM_TIMEOUT" '^[1-9][0-9]{0,3}$'
 valid --mem-floor "$MEM_FLOOR" '^[1-9][0-9]{0,6}$'
 valid --abort-silent "$ABORT_SILENT" '^[1-9][0-9]{0,2}$'
+installer_env_check
 [ -n "$TEMPLATE" ] && [ "$TEMPLATE" = "$VMID" ] && die "--vmid and --template-vmid are the same — the template is never a clone target"
 case "$SUB" in provision|deploy|verify|teardown|all) ;; *) die "unknown subcommand: $SUB (try --help)" ;; esac
 # deploy ends every memory sample with timeout(1). Without it each sample

@@ -1027,6 +1027,16 @@ firewall rule on the bridge) is a later hardening step.
   the available memory it reported. This needs `timeout` (coreutils) on the
   operator's machine: `deploy` and `all` refuse to start without it, before
   any ssh, because every sample would otherwise read as unanswered.
+- `--installer-env NAME=VALUE` adds a variable to the environment the
+  guest's installer (`plan` and `run`) is started with. Only
+  `MALCOLM_OS_MEM_G` (OpenSearch heap, whole GiB) and `MALCOLM_LS_MEM_M`
+  (Logstash heap, whole MiB) are accepted, each once; any other name and any
+  value that is not a whole number is refused before any ssh. The transcript
+  names what was passed. It is a test-host aid, for a clone too small for the
+  heaps `scripts/r770-malcolm-deploy.sh` computes from the guest's memory: a
+  pass with capped heaps does not prove the R770's own heap sizing, which the
+  R770 computes from its own memory. Without the option the installer's
+  command line is unchanged. Nothing on the R770 takes this option.
 - Two abort triggers exist, and neither has a default: `--mem-floor <MiB>`
   aborts the installer when a sample shows less available memory than that,
   and `--abort-silent <N>` aborts it when the guest leaves N samples in a row
