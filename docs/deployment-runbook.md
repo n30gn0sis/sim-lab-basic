@@ -1011,6 +1011,38 @@ firewall rule on the bridge) is a later hardening step.
   holds a volume of that VMID.
 - `deploy` exits 2 on a first install, because `plan` reads READY WITH
   WARNINGS there (no Docker yet, no previous bundle). That is expected.
+- While the installer runs, `deploy` samples the guest's memory every
+  `--mem-every` seconds (default 60): `free -m`, the processes with the
+  largest RSS, `docker stats` and the kernel's out-of-memory lines. Each
+  answer, or `NO ANSWER`, is appended with the time it took to
+  `r770-evidence/r770-proxmox-e2e-<V>-memory-<ts>.log` on the operator's
+  machine, so a guest that stops answering cannot take its record with it.
+  The first sample is taken as the installer starts.
+- A sample that takes longer than `--mem-timeout` seconds (default 45) is
+  ended on the operator's machine and logged `NO ANSWER`. That covers a
+  guest whose sshd still answers while its commands no longer return, which
+  the ssh connection timeouts alone do not. When the guest had already sent
+  part of its answer, those lines are kept, the sample is logged
+  `INCOMPLETE` and still counted unanswered, and `--mem-floor` is judged on
+  the available memory it reported. This needs `timeout` (coreutils) on the
+  operator's machine: `deploy` and `all` refuse to start without it, before
+  any ssh, because every sample would otherwise read as unanswered.
+- Two abort triggers exist, and neither has a default: `--mem-floor <MiB>`
+  aborts the installer when a sample shows less available memory than that,
+  and `--abort-silent <N>` aborts it when the guest leaves N samples in a row
+  unanswered, which is at most N x (`--mem-every` + `--mem-timeout`) seconds
+  of silence. An answered sample starts the count again. Without them the
+  run only records. An abort sends TERM to the installer's session in the
+  guest and says so when the guest did not take it, ends the installer's ssh
+  on the operator's machine, FAILs `deploy` and still pulls the evidence.
+  Malcolm's containers are not stopped by an abort: the clone keeps running
+  until `teardown`. Choose the floor from an earlier run's memory log, not
+  from a guess.
+- Ctrl-C on a stand-alone `deploy` ends the installer's ssh as well; the
+  guest is left as it is.
+- The clone's memory is the template's: it is set once, with
+  `harness/r770-proxmox-prep.sh template --memory <MiB>`, and this script
+  never changes it.
 - `verify` runs the installed bundle's `r770-validate.sh` on the areas host,
   network, portal and airgap. It takes the interfaces from the guest's
   `/etc/lab/install.conf`, writes its report to `/var/tmp/r770-e2e-verify`,
@@ -1019,7 +1051,10 @@ firewall rule on the bridge) is a later hardening step.
   but only of the clone **that invocation** made. It never removes an earlier
   run's leftover; that takes an explicit `teardown` naming its VMID.
   Unattended, it needs `--yes`, or the destroy gate would leave the clone
-  behind.
+  behind. When that invocation's own `deploy` fails after the installer
+  started (a failed step, or an abort), `all` still runs `verify` on the
+  partial install before the teardown. It skips `verify` when the installer
+  never started, and when the VM is not the clone that invocation made.
 - `teardown` destroys only the disks the clone's config references
   (`--destroy-unreferenced-disks 0`). A volume of that VMID still on the
   storage afterwards is reported as a WARN and left for you to judge. Guest evidence lands as `r770-proxmox-e2e-<V>-*.tar` in
