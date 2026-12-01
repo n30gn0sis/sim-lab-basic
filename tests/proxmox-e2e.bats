@@ -16,7 +16,8 @@ setup() {
     # STORAGE_RC, KEY_RC, DESTROY_KEEPS, GUEST_RC, CI_RC, PLAN_RC, RUN_RC,
     # VALIDATE_RC, FOREIGN_FS, RUN_HOLD, RELEASE_AT, SAMPLE_RC, MEMAVAIL_KB,
     # SAMPLE_RCS (one exit per sample, in order; 0 past the end), SAMPLE_HANG
-    # (a sample that never answers), PKILL_RC (the stop fails in the guest).
+    # (a sample that never answers), SAMPLE_PARTIAL (with SAMPLE_HANG: the
+# MemAvailable line arrives, then nothing), PKILL_RC (the stop fails in the guest).
     # The guest's media mount is a real directory,
     # $S/media: what deploy streams, touches and tests there is on disk, so a
     # test can run the bundle's own verifier over the pushed tree.
@@ -80,11 +81,11 @@ case "$cmd" in
                                               n=$(( $(cat "$S/samples" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$S/samples"
                                               [ "$n" -lt "${RELEASE_AT:-1}" ] || touch "$S/release"
                                               if [ "${SAMPLE_HANG:-0}" = 1 ]; then    # sshd answered, the command never does
+                                                  [ "${SAMPLE_PARTIAL:-0}" = 1 ] && echo "MEMAVAIL_KB=${MEMAVAIL_KB:-8388608}"
                                                   h=0; while [ "$h" -lt 30000000 ]; do h=$((h + 1)); done
                                                   touch "$S/sample-outlived"; exit 0
                                               fi
                                               if [ -n "${SAMPLE_RCS:-}" ]; then
-                                                  # shellcheck disable=SC2086
                                                   set -- $SAMPLE_RCS; shift $((n - 1)) 2>/dev/null || set --
                                                   [ "${1:-0}" = 0 ] || exit "$1"
                                               fi
@@ -767,6 +768,43 @@ memlog() { ls "$KIT_EVIDENCE_DIR"/r770-proxmox-e2e-9771-memory-*.log; }
     [[ "$output" == *"no --mem-floor given"* && "$output" == *"no --abort-silent given"* ]]
     run e2e deploy "${DP[@]}" --dry-run --mem-floor 512 --abort-silent 4
     [[ "$output" == *"under 512 MiB available"* && "$output" == *"after 4 samples in a row unanswered"* ]]
+}
+
+# ── re-review of PR #56: F1, F2 ─────────────────────────────────────────────
+
+@test "deploy and all refuse to start on a machine without timeout: no sample could be bounded, and no ssh is made" {
+    own_vm
+    rm -f "$REAL/timeout"
+    RUN_HOLD=1 RELEASE_AT=2 run e2e deploy "${DP[@]}" --abort-silent 2
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"timeout"*"coreutils"* ]]
+    [[ "$output" != *"aborted"* ]]
+    ! grep -q '^ssh ' "$STUB_LOG"; [ ! -e "$S/installer.pid" ]
+    rm -f "$S/vm.conf" "$MARKER"
+    run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"timeout"*"coreutils"* ]]
+    ! grep -q '^ssh ' "$STUB_LOG"; [ -z "$(changed)" ]
+    # the subcommands that take no sample are not held to it
+    run e2e teardown "${TD[@]}" --dry-run
+    echo "$output"; [[ "$output" != *"coreutils"* ]]
+}
+
+@test "a sample ended by --mem-timeout keeps what the guest had already said, and the floor is judged on it" {
+    own_vm
+    SAMPLE_HANG=1 SAMPLE_PARTIAL=1 MEMAVAIL_KB=102400 RUN_HOLD=1 RELEASE_AT=999 run e2e deploy "${DP[@]}" --mem-timeout 1 --mem-floor 512
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  installer run aborted"*"100 MiB available, under the floor"* ]]
+    log=$(memlog); cat "$log"
+    grep -q '^MEMAVAIL_KB=102400$' "$log"
+    grep -q '^INCOMPLETE (no full reply within 1s' "$log"
+    [ "$(cat "$S/samples")" -eq 1 ]
+    # above the floor the cut-short sample is still one the guest did not finish: --abort-silent counts it
+    rm -f "$S/samples" "$S/release" "$S/killed" "$KIT_EVIDENCE_DIR"/r770-proxmox-e2e-9771-memory-*.log; : > "$STUB_LOG"
+    SAMPLE_HANG=1 SAMPLE_PARTIAL=1 RUN_HOLD=1 RELEASE_AT=999 run e2e deploy "${DP[@]}" --mem-timeout 1 --mem-floor 512 --abort-silent 2
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"2 samples in a row"* ]]
+    [ "$(grep -c '^MEMAVAIL_KB=8388608$' "$(memlog)")" -eq 2 ]
 }
 
 @test "all tears the clone down when provision fails after the clone (a NIC on a physical bridge)" {

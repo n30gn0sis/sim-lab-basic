@@ -61,7 +61,9 @@
 #   --mem-every SECS   how often deploy samples the guest's memory while the
 #                      installer runs (default 60). Recording only
 #   --mem-timeout SECS how long one sample may take before THIS machine ends
-#                      it and logs it unanswered (default 45). Recording only
+#                      it and logs it unanswered (default 45). Recording only.
+#                      Needs timeout (coreutils) here: deploy and all refuse
+#                      to start without it
 #   --mem-floor MIB    abort the installer when a sample shows less available
 #                      memory than this. No default: without it nothing is
 #                      aborted on a number, whatever the samples say
@@ -91,7 +93,8 @@
 # r770-evidence/r770-proxmox-e2e-<vmid>-memory-<ts>.log on THIS machine: a
 # guest that stops answering cannot take its own record with it. A sample is
 # ended here after --mem-timeout seconds, so a guest whose sshd still answers
-# while its commands crawl is counted unanswered too. The first sample is
+# while its commands crawl is counted unanswered too; what it had already
+# sent is kept (INCOMPLETE) and the floor is judged on it. The first sample is
 # taken as the installer starts, so Malcolm's start is always inside the
 # record. The two abort triggers are the operator's and have no default. An
 # abort TERMs the installer's session in the guest (best effort: a silent
@@ -402,30 +405,35 @@ MEMLOG=""; SAMPLES=0; UNANSWERED=0; SILENT_RUN=0; ABORT_WHY=""
 # mem_sample — append one sample to $MEMLOG; set ABORT_WHY when a trigger the
 # operator armed fires. An unanswered sample is recorded as such, never guessed.
 mem_sample() {
-    local out rc=0 kb mib t0=$SECONDS
+    local out rc=0 kb mib how t0=$SECONDS
     SAMPLES=$((SAMPLES + 1))
     printf '== sample %s %s ==\n' "$SAMPLES" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$MEMLOG"
     out=$(guest_quick "$SAMPLE_CMD" 2>/dev/null) || rc=$?
     if [ "$rc" != "0" ]; then
+        # A sample cut short still counts as unanswered, but the lines the
+        # guest had already sent are kept and the floor is judged on them.
         UNANSWERED=$((UNANSWERED + 1)); SILENT_RUN=$((SILENT_RUN + 1))
+        how="NO ANSWER (no reply"; [ -z "$out" ] || { how="INCOMPLETE (no full reply"; printf '%s\n' "$out" >> "$MEMLOG"; }
         case "$rc" in
-            124|137) printf 'NO ANSWER (no reply within %ss: the sample was ended on this machine, --mem-timeout)\n' "$MEM_TIMEOUT" >> "$MEMLOG" ;;
-            *)       printf 'NO ANSWER (ssh exit %s)\n' "$rc" >> "$MEMLOG" ;;
+            124|137) printf '%s within %ss: the sample was ended on this machine, --mem-timeout)\n' "$how" "$MEM_TIMEOUT" >> "$MEMLOG" ;;
+            *)       printf '%s (ssh exit %s)\n' "${how%% (*}" "$rc" >> "$MEMLOG" ;;
         esac
-        printf 'took %ss\n' "$((SECONDS - t0))" >> "$MEMLOG"
-        if [ -n "$ABORT_SILENT" ] && [ "$SILENT_RUN" -ge "$ABORT_SILENT" ]; then
-            ABORT_WHY="the guest left $SILENT_RUN samples in a row unanswered (--abort-silent $ABORT_SILENT)"
-        fi
-        return 0
+    else
+        SILENT_RUN=0
+        printf '%s\n' "$out" >> "$MEMLOG"
     fi
-    SILENT_RUN=0
-    printf '%s\n' "$out" >> "$MEMLOG"
     printf 'took %ss\n' "$((SECONDS - t0))" >> "$MEMLOG"
     kb=$(printf '%s\n' "$out" | sed -n 's/^MEMAVAIL_KB=\([0-9][0-9]*\)$/\1/p' | head -1)
-    if [ -z "$kb" ]; then printf 'MemAvailable not readable in this sample\n' >> "$MEMLOG"; return 0; fi
-    mib=$((kb / 1024))
-    if [ -n "$MEM_FLOOR" ] && [ "$mib" -lt "$MEM_FLOOR" ]; then
-        ABORT_WHY="the guest has $mib MiB available, under the floor (--mem-floor $MEM_FLOOR)"
+    if [ -n "$kb" ]; then
+        mib=$((kb / 1024))
+        if [ -n "$MEM_FLOOR" ] && [ "$mib" -lt "$MEM_FLOOR" ]; then
+            ABORT_WHY="the guest has $mib MiB available, under the floor (--mem-floor $MEM_FLOOR)"
+        fi
+    elif [ "$rc" = "0" ]; then
+        printf 'MemAvailable not readable in this sample\n' >> "$MEMLOG"
+    fi
+    if [ -z "$ABORT_WHY" ] && [ "$rc" != "0" ] && [ -n "$ABORT_SILENT" ] && [ "$SILENT_RUN" -ge "$ABORT_SILENT" ]; then
+        ABORT_WHY="the guest left $SILENT_RUN samples in a row unanswered (--abort-silent $ABORT_SILENT)"
     fi
 }
 # triggers_said — the abort triggers the operator armed, in words
@@ -794,6 +802,13 @@ valid --mem-floor "$MEM_FLOOR" '^[1-9][0-9]{0,6}$'
 valid --abort-silent "$ABORT_SILENT" '^[1-9][0-9]{0,2}$'
 [ -n "$TEMPLATE" ] && [ "$TEMPLATE" = "$VMID" ] && die "--vmid and --template-vmid are the same — the template is never a clone target"
 case "$SUB" in provision|deploy|verify|teardown|all) ;; *) die "unknown subcommand: $SUB (try --help)" ;; esac
+# deploy ends every memory sample with timeout(1). Without it each sample
+# would fail to start and read as unanswered, and --abort-silent would abort
+# a healthy install — so deploy (and all, before it clones) refuses here.
+case "$SUB" in
+    deploy|all) command -v timeout >/dev/null 2>&1 \
+        || die "timeout (coreutils) is not on this machine's PATH — $SUB ends every memory sample with it; without it each sample would read as unanswered. Install coreutils' timeout and rerun" ;;
+esac
 need_arg --pve "$PVE"; need_arg --pve-user "$PVE_USER"; need_arg --identity "$IDENTITY"; need_arg --vmid "$VMID"
 { [ -f "$IDENTITY" ] && [ -r "$IDENTITY" ]; } || die "--identity $IDENTITY: no such readable file on this machine"
 head -1 "$IDENTITY" | grep -qE '^-----BEGIN [A-Z ]*PRIVATE KEY-----' \

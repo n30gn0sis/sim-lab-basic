@@ -1021,7 +1021,12 @@ firewall rule on the bridge) is a later hardening step.
 - A sample that takes longer than `--mem-timeout` seconds (default 45) is
   ended on the operator's machine and logged `NO ANSWER`. That covers a
   guest whose sshd still answers while its commands no longer return, which
-  the ssh connection timeouts alone do not.
+  the ssh connection timeouts alone do not. When the guest had already sent
+  part of its answer, those lines are kept, the sample is logged
+  `INCOMPLETE` and still counted unanswered, and `--mem-floor` is judged on
+  the available memory it reported. This needs `timeout` (coreutils) on the
+  operator's machine: `deploy` and `all` refuse to start without it, before
+  any ssh, because every sample would otherwise read as unanswered.
 - Two abort triggers exist, and neither has a default: `--mem-floor <MiB>`
   aborts the installer when a sample shows less available memory than that,
   and `--abort-silent <N>` aborts it when the guest leaves N samples in a row
