@@ -943,3 +943,76 @@ memlog() { ls "$KIT_EVIDENCE_DIR"/r770-proxmox-e2e-9771-memory-*.log; }
     done
     ! grep -q '^ssh' "$STUB_LOG"
 }
+
+# ── --installer-env: the two Malcolm heap caps, a test-host aid ──────────────
+
+INST='/mnt/r770-media/bundle-fixture/kit/scripts/r770-install.sh'
+
+@test "--installer-env passes the two heap caps to the installer's plan and run, in the order given, and the transcript says so" {
+    own_vm
+    run e2e deploy "${DP[@]}" --installer-env MALCOLM_OS_MEM_G=2 --installer-env MALCOLM_LS_MEM_M=1500
+    echo "$output"; [ "$status" -eq 0 ]
+    grep -qE "^ssh -F [^ ]+ lab@192\.0\.2\.10 sudo env KIT_EVIDENCE_DIR=/var/tmp/r770-e2e-evidence MALCOLM_OS_MEM_G=2 MALCOLM_LS_MEM_M=1500 $INST plan --conf /etc/lab/install.conf --non-interactive\$" "$STUB_LOG"
+    grep -qE "^ssh -F [^ ]+ lab@192\.0\.2\.10 sudo env KIT_EVIDENCE_DIR=/var/tmp/r770-e2e-evidence MALCOLM_OS_MEM_G=2 MALCOLM_LS_MEM_M=1500 $INST run --yes --conf /etc/lab/install.conf\$" "$STUB_LOG"
+    [[ "$output" == *"installer environment (--installer-env): MALCOLM_OS_MEM_G=2 MALCOLM_LS_MEM_M=1500"* ]]
+    [[ "$output" == *"test-host aid"*"does not prove the R770's own heap sizing"* ]]
+    [[ "$output" == *"PASS  installer run: INSTALLED"* ]]
+    # one of the two alone, and through `all`
+    rm -f "$S/vm.conf" "$MARKER"; : > "$STUB_LOG"
+    run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media --installer-env MALCOLM_LS_MEM_M=1500
+    echo "$output"; [ "$status" -eq 0 ]
+    grep -qE "sudo env KIT_EVIDENCE_DIR=/var/tmp/r770-e2e-evidence MALCOLM_LS_MEM_M=1500 $INST run --yes --conf /etc/lab/install.conf\$" "$STUB_LOG"
+    ! grep -q 'MALCOLM_OS_MEM_G' "$STUB_LOG"
+}
+
+@test "without --installer-env the installer's plan and run command lines are exactly what they were, and nothing is said about an environment" {
+    own_vm
+    run e2e deploy "${DP[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    grep -qE "^ssh -F [^ ]+ lab@192\.0\.2\.10 sudo env KIT_EVIDENCE_DIR=/var/tmp/r770-e2e-evidence $INST plan --conf /etc/lab/install.conf --non-interactive\$" "$STUB_LOG"
+    grep -qE "^ssh -F [^ ]+ lab@192\.0\.2\.10 sudo env KIT_EVIDENCE_DIR=/var/tmp/r770-e2e-evidence $INST run --yes --conf /etc/lab/install.conf\$" "$STUB_LOG"
+    ! grep -q 'MALCOLM_' "$STUB_LOG"
+    [[ "$output" != *"installer environment"* && "$output" != *"MALCOLM_"* ]]
+    [[ "$output" == *"+ ssh -F "*" lab@192.0.2.10 sudo env KIT_EVIDENCE_DIR=/var/tmp/r770-e2e-evidence $INST run --yes --conf /etc/lab/install.conf"* ]]
+}
+
+@test "--installer-env refuses every name but the two heap caps, by name, and every value that is not a whole number, before any ssh" {
+    own_vm
+    for n in MALCOLM_WAIT_SECS MALCOLM_HOME PATH LD_PRELOAD KIT_EVIDENCE_DIR malcolm_os_mem_g MALCOLM_OS_MEM_G2; do
+        run e2e deploy "${DP[@]}" --installer-env "$n=2"
+        echo "$output"; [ "$status" -eq 1 ]
+        [[ "$output" == *"--installer-env"*"'$n'"*"only MALCOLM_OS_MEM_G and MALCOLM_LS_MEM_M"* ]]
+    done
+    for v in '' 0 02 -1 1.5 2g 1500m ' 2' '2 ' '2;reboot' '$(id)' 'a=b' 123456; do
+        run e2e deploy "${DP[@]}" --installer-env "MALCOLM_OS_MEM_G=$v"
+        echo "$output"; [ "$status" -eq 1 ]
+        [[ "$output" == *"--installer-env MALCOLM_OS_MEM_G"*"whole number"* ]]
+    done
+    for a in '' MALCOLM_OS_MEM_G '=2' 'MALCOLM_OS_MEM_G 2'; do
+        run e2e deploy "${DP[@]}" --installer-env "$a"
+        echo "$output"; [ "$status" -eq 1 ]
+        [[ "$output" == *"--installer-env"*"NAME=VALUE"* ]]
+    done
+    run e2e deploy "${DP[@]}" --installer-env
+    [ "$status" -eq 1 ]; [[ "$output" == *"--installer-env"*"NAME=VALUE"* ]]
+    run e2e deploy "${DP[@]}" --installer-env MALCOLM_OS_MEM_G=2 --installer-env MALCOLM_OS_MEM_G=3
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"--installer-env MALCOLM_OS_MEM_G is given twice"* ]]
+    ! grep -q '^ssh' "$STUB_LOG"
+}
+
+@test "deploy --dry-run names the installer environment and starts no installer" {
+    own_vm
+    run e2e deploy "${DP[@]}" --dry-run --installer-env MALCOLM_OS_MEM_G=2 --installer-env MALCOLM_LS_MEM_M=1500
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" == *"installer environment (--installer-env): MALCOLM_OS_MEM_G=2 MALCOLM_LS_MEM_M=1500"* ]]
+    [[ "$output" == *"DRY-RUN"*"sudo env KIT_EVIDENCE_DIR=/var/tmp/r770-e2e-evidence MALCOLM_OS_MEM_G=2 MALCOLM_LS_MEM_M=1500 $INST run --yes"* ]]
+    ! grep -q 'r770-install.sh run' "$STUB_LOG"
+}
+
+@test "the help names --installer-env, its two names, and that a capped pass does not prove the R770's heap sizing" {
+    run e2e --help
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"--installer-env NAME=VALUE"* && "$output" == *"MALCOLM_OS_MEM_G"* && "$output" == *"MALCOLM_LS_MEM_M"* ]]
+    [[ "$output" == *"does not prove the R770's own heap sizing"* ]]
+}
