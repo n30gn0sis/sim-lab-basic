@@ -44,7 +44,11 @@ DOCKER_PKGS="docker-ce docker-ce-cli containerd.io docker-compose-plugin"
 # with the other; found 2026-11-10 — tshark shipped in apt/ and nothing installed it.
 # ethtool: r770-capture-ports.sh requires it, and r770-capture-offloads@.service
 # runs it at every boot (final review 2026-11-11, I2).
-BASE_PKGS="python3-venv python3-pip-whl python3-ruamel.yaml python3-dotenv easy-rsa nginx ubridge ethtool tcpdump tshark"
+# unzip: Malcolm's unpack step runs it, and preflight promises a later stage
+# installs it; found 2026-11-30 — it shipped in apt/ and nothing installed it,
+# so the E2E clone died at unpack. Every tool preflight promises must be here
+# or in DOCKER_PKGS (tests/import-bundle.bats holds the two together).
+BASE_PKGS="python3-venv python3-pip-whl python3-ruamel.yaml python3-dotenv unzip easy-rsa nginx ubridge ethtool tcpdump tshark"
 
 BUNDLE=""; MEDIA=""; DEVICE=""
 usage() { usage_from_header 3; exit 0; }
@@ -75,6 +79,7 @@ cmd_preflight() {
     for t in tar gzip findmnt python3; do
         if command -v "$t" >/dev/null 2>&1; then pass "tool present: $t"; else fail "tool missing: $t"; fi
     done
+    # a promise the apt stage (unzip, in BASE_PKGS) and the docker stage (DOCKER_PKGS) keep
     for t in docker unzip; do
         if command -v "$t" >/dev/null 2>&1; then pass "tool present: $t"; else warn "tool not yet present: $t — it is installed from the bundle's apt/ by a later stage"; fi
     done

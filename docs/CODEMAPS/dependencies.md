@@ -56,6 +56,7 @@ software reaches the box through the bundle and nowhere else.
 |---|---|
 | `python3-venv` | `gns3-deploy venv` (the rehearsal's venv came up with no pip) |
 | `python3-ruamel.yaml`, `python3-dotenv` | `malcolm-deploy unpack` / `configure` (Malcolm's installer) |
+| `unzip` | `malcolm-deploy unpack` (the bundled installer is a zip) |
 | `easy-rsa` | `portal-deploy ca` / `cert` |
 | `nginx` | `portal-deploy nginx` |
 | `ubridge` | `gns3-deploy service` (without it no GNS3 project opens) |

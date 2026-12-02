@@ -515,6 +515,16 @@ exit 0'
     [[ "$output" == *"SKIP  malcolm after load"*"python3-ruamel.yaml"* ]]
 }
 
+@test "plan: with only unzip absent, malcolm is reviewed up to load and the SKIP names unzip" {
+    # unpack requires unzip (E2E rehearsal 2026-11-30); plan must not review a step that would refuse
+    good_conf
+    stub dpkg 'case "$*" in "-s unzip") exit 1;; *) exit 0;; esac'
+    run inst plan --conf "$CONF"
+    echo "$output"
+    grep -q "^malcolm full --bundle $BUNDLE --to load --dry-run" "$STUB_LOG"
+    [[ "$output" == *"SKIP  malcolm after load"*"unzip"* ]]
+}
+
 @test "INDEX_PATTERN reaches the dashboards step as --index-pattern; left empty, the child decides (and refuses)" {
     good_conf; echo 'INDEX_PATTERN=arkime_sessions3-*' >> "$CONF"
     run inst run --conf "$CONF" --yes --from dashboards --to dashboards

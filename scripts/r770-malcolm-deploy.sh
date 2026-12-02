@@ -135,7 +135,8 @@ cmd_unpack() {
     local b zip; b=$(bundle_dir "$BUNDLE") || exit 1
     # Both were missing from the first bundle and would have failed on the
     # R770 after the media crossed the gap, costing a full cycle.
-    require_pkg python3-ruamel.yaml python3-dotenv
+    # unzip: nothing installed it until 2026-11-30, and the step found out at the call.
+    require_pkg python3-ruamel.yaml python3-dotenv unzip
     zip=$(glob_one "$b/malcolm" 'malcolm-*-docker_install.zip') || exit 1
     if [ -f "$(installer)" ] && [ "$FORCE" != "1" ]; then
         pass "installer already unpacked at $(installer) (--force to redo)"
