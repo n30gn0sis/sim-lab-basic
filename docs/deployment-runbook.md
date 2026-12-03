@@ -847,8 +847,8 @@ destroys the clone. Transport is ssh + `qm` on the Proxmox host, as for
 `harness/r770-staging-vm.sh`; there is no API token.
 
 **Prepare once, on the Proxmox host.** `harness/r770-proxmox-prep.sh` does
-the first three items below. The operator runs it there as root; an agent
-never does. Every change is gated, and a rerun reports what is already in
+the first three items below. The operator runs it there as root, or an agent
+the operator has authorized for the rehearsal does, over root ssh. Every change is gated, and a rerun reports what is already in
 place and leaves it alone. The E2E driver checks what it can and changes none
 of it.
 

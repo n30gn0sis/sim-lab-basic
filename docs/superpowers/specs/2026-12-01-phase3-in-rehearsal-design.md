@@ -1,7 +1,7 @@
 # Phase 3 in the Proxmox rehearsal: the storage scripts join the kit, and three runs to a recorded pass
 
 **Date:** 2026-12-01
-**Status:** decisions taken with the operator in a grilling session, awaiting the operator's review of this text
+**Status:** reviewed and merged by the operator (PR #58, 2026-12-03). **Amended 2026-12-03 (operator):** D9 is reversed and D10's removal changes hands; see both rows
 **Redraws:** the destination of issue #42 (Wayfinder map: Proxmox E2E)
 **Builds on:** `harness/r770-proxmox-prep.sh`, `harness/r770-proxmox-e2e.sh`, and
 the records in `docs/rehearsals/`.
@@ -62,8 +62,8 @@ the commit that passed.
 | D6 | The clone's `ubuntu-vg0` carries a small stand-in `lv-var`, so the grow step runs. `/var` itself stays on the clone's root disk. The R770's containerd verdict is worked out from the space need the import step prints, against the 50 GiB `/var` the grow step leaves | building the template with `/var` mounted from `lv-var`; skipping the grow step |
 | D7 | The layout is rehearsed **as designed** first. Whether the R770 gets a ninth volume for `/var/lib/containerd`, or Docker's containerd image store is turned off, is decided by the operator after the probe run shows the import step's verdict | adding `lv_containerd` to the design before seeing a run |
 | D8 | PR #40 (the Malcolm pin move) is finished and merged before any run | proving the harness on the 2026-11-12 pin first |
-| D9 | `harness/r770-proxmox-prep.sh` is run by the operator on the Proxmox host, as its header says. The agent runs everything from the test VM onward; "unattended" means from that point | the agent running prep over root ssh; changing the header's rule |
-| D10 | Across the three runs the test bridge and the key stay in place. The operator rebuilds the template once, when the storage stage changes what it must hold. Everything is removed, with the read-only proof, after the finish-line run | a full preparation and removal for each run |
+| D9 | **Reversed 2026-12-03 (operator: "yes run the full prep and final removal").** The agent runs `harness/r770-proxmox-prep.sh` on the Proxmox host over root ssh, every step (bridge, key, template, test VM, and the template rebuild), and the script's header and the runbook say so. Its gates stay: each change is still printed as current, proposed and rollback in the transcript, and the agent answers them with `--yes` under the operator's standing authorization for this rehearsal. That authorization covers what the rehearsal creates on the Proxmox host and nothing else there; it never covers the R770. *As first decided on 2026-12-01: the operator ran prep and the agent ran everything from the test VM onward* | keeping prep with the operator (the 2026-12-01 decision) |
+| D10 | Across the three runs the test bridge and the key stay in place. The template is rebuilt once, when the storage stage changes what it must hold. Everything is removed, with the read-only proof, after the finish-line run. Since 2026-12-03 the agent does both (see D9) | a full preparation and removal for each run |
 
 ## The three runs
 
@@ -137,12 +137,12 @@ operator gives. No default.
 
 1. This spec and the redrawn issue #42, for the operator's review.
 2. PR #40: brought up to `main`, its failing check fixed, merged.
-3. Operator: prep (bridge, key, template with the existing layout, test VM).
+3. Agent (operator until 2026-12-03, see D9): prep (bridge, key, template with the existing layout, test VM).
    Baseline run. Record.
 4. D3, D5, then D6 and D4, each its own PR with its tests first.
-5. Operator: template rebuilt with the new layout. Probe run. Record.
+5. Agent: template rebuilt with the new layout. Probe run. Record.
 6. Operator: the D7 decision. Its change, as a PR.
-7. Finish-line run. Record. Operator: removal, with the read-only proof.
+7. Finish-line run. Record. Agent: removal, with the read-only proof.
 
 ## Differences from the R770 that remain
 
