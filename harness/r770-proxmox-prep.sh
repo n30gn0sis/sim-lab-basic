@@ -3,7 +3,8 @@
 # r770-proxmox-prep.sh — the one-time Proxmox preparation that
 # harness/r770-proxmox-e2e.sh expects (docs/deployment-runbook.md, "Rehearsal:
 # the whole lab on a throwaway Proxmox clone"). Runs ON THE PROXMOX HOST, as
-# root, by the operator. It is never run by an agent and never on the R770.
+# root, by the operator, or by an agent the operator has authorized for the
+# rehearsal (spec 2026-12-01, D9 as amended 2026-12-03). Never on the R770.
 #
 #   r770-proxmox-prep.sh bridge   --node N --bridge B --bridge-cidr CIDR     (GATED)
 #   r770-proxmox-prep.sh key      --node N --pubkey FILE --sshkeys PATH      (GATED)
