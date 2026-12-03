@@ -12,8 +12,11 @@ finish line.
   `docs/rehearsals/2026-11-12-final-pass.md`). Its record has not been written.
 - **The R770's logical volumes.** The import preflight requires the eight
   volumes listed in `scripts/r770-import-bundle.sh` (`LVS`). The operator's
-  build notes do not show them created on the R770 yet; create them before
-  `plan`, or `plan` stops on them.
+  build notes do not show them created on the R770 yet. They are made by
+  `scripts/r770-phase3-run.sh` (`check`, then `apply`), which ships in the
+  bundle's `kit/scripts/`; run it before `plan`, or `plan` stops on them. No
+  R770 work starts before the Proxmox rehearsal's finish-line run is recorded
+  (`docs/superpowers/specs/2026-12-01-phase3-in-rehearsal-design.md`).
 - **First reboot on the R770:** check `systemctl --failed`. A configured NIC
   with no cable delays boot by two minutes (final pass F4).
 
