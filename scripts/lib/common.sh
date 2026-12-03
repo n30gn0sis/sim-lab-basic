@@ -46,6 +46,25 @@ kit_init() {
     umask 022
 }
 
+# transcript_dir_reason — why this run's transcript could not be kept; prints
+# nothing when it can. For the scripts that change a host with no step to
+# repeat (the storage step): they refuse on a reason, where kit_init alone
+# would carry on with no record. A kit that sits in a bundle (kit/KIT_COMMIT)
+# must also never write under the bundle's root, where the verifier FAILs any
+# file the manifest does not list. Creates the directory when it may.
+transcript_dir_reason() {
+    [ "${KIT_NO_TEE:-0}" = "1" ] && return 0
+    local dir="${KIT_EVIDENCE_DIR:-$PWD/r770-evidence}" d top abs
+    case "$dir" in /*) ;; *) dir="$PWD/$dir" ;; esac
+    if [ -e "$KIT_DIR/KIT_COMMIT" ]; then
+        top=$(cd "$KIT_DIR/.." && pwd -P)
+        d=$dir; while [ ! -d "$d" ] && [ "$d" != "/" ]; do d=$(dirname "$d"); done
+        abs=$(cd "$d" && pwd -P)
+        case "$abs/" in "$top"/*) printf '%s is inside the bundle (%s), whose verifier fails on any file its manifest does not list' "$dir" "$top"; return 0 ;; esac
+    fi
+    { mkdir -p "$dir" 2>/dev/null && [ -w "$dir" ]; } || printf '%s cannot be created or written' "$dir"
+}
+
 die()  { echo "${SELF}: $*" >&2; exit 1; }
 pass() { printf 'PASS  %s\n' "$*"; PASSED=$((PASSED + 1)); }
 warn() { printf 'WARN  %s\n' "$*"; WARNED=$((WARNED + 1)); }

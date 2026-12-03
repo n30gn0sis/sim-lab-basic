@@ -5,7 +5,11 @@
 #
 # Runs ON the R770, as root, from the bundle's kit/scripts/ on the transfer
 # media, before r770-install.sh. r770-storage-apply.sh must sit beside it.
-# Keep the transcript it writes: it is the record of what was done.
+# Keep the transcript it writes: it is the record of what was done. It lands
+# under ./r770-evidence (KIT_EVIDENCE_DIR moves it), and both modes REFUSE to
+# run when that directory cannot be written or lies inside the bundle: start
+# it from a writable directory outside the media. KIT_DRY_RUN is refused by
+# apply.
 #
 #   check              read-only: identity, storage-script hash, the virtual
 #                      disk's discard support, fstab's last byte, and the
@@ -93,10 +97,16 @@ apply() {
 }
 
 case "${1:-}" in -h|--help) usage ;; esac
-kit_init "r770-phase3-run"
-# One transcript, this one: the storage script's lines arrive through it in order.
-export KIT_NO_TEE=1
 [ "$(id -u)" = 0 ] || refuse "must run as root"
+[ "$DRY" != "1" ] || [ "${1:-}" != apply ] \
+    || refuse "KIT_DRY_RUN is set, and apply has no dry run: check is the read-only mode; nothing changed"
+case "${1:-}" in check|apply)
+    why=$(transcript_dir_reason)
+    [ -z "$why" ] || refuse "the transcript cannot be kept: $why — run from a writable directory outside the bundle, or set KIT_EVIDENCE_DIR to one; nothing changed"
+    kit_init "r770-phase3-run"
+    # One transcript, this one: the storage script's lines arrive through it in order.
+    export KIT_NO_TEE=1 ;;
+esac
 case "${1:-}" in
     check)
         [ $# -eq 1 ] || refuse "check takes no arguments"

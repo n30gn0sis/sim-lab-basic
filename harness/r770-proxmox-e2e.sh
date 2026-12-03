@@ -896,11 +896,12 @@ cmd_all() {
     fi
     [ "$DRY" = "1" ] && PLANNED=1
     # The template's layout decides whether there is a storage stage: read
-    # before anything is cloned. A template that cannot be read is provision's
-    # refusal to make, not this one's.
+    # before anything is cloned, and never guessed. A read that failed must not
+    # send a clone that needs the storage stage on to deploy without it.
     tcfg=$(pve qm config "$TEMPLATE" 2>/dev/null) || tcfg=""
+    [ -n "$tcfg" ] || die "cannot read template $TEMPLATE on $PVE (qm config) — its layout decides whether there is a storage stage, so nothing is cloned without it"
     printf '%s\n' "$tcfg" | grep -qE "^cicustom: .*snippets/${R770_SNIPPET}(,|\$)" && want_storage=1
-    [ -z "$STORAGE_SCALE" ] || [ "$want_storage" = "1" ] || [ -z "$tcfg" ] \
+    [ -z "$STORAGE_SCALE" ] || [ "$want_storage" = "1" ] \
         || die "--storage-scale was given, but template $TEMPLATE has the rehearsed layout (cloud-init makes its volumes), so no storage stage would run — drop --storage-scale, or build the template with r770-proxmox-prep.sh template --layout r770"
     RUN_ID="$(date +%Y%m%d%H%M%S)-$RANDOM$RANDOM"   # provision stamps this one; teardown acts only on it
     trap 'all_teardown' EXIT

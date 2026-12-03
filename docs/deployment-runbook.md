@@ -73,13 +73,17 @@ in `kit/scripts/`. Neither names a block device: both act only inside the
 volume group `ubuntu-vg0`.
 
 ```bash
-cd /mnt/bundle/bundle-YYYYMMDD/kit
-sudo ./scripts/r770-phase3-run.sh check     # read-only: identity, discard support, fstab, the plan
-sudo ./scripts/r770-phase3-run.sh apply     # grow /var, then one volume at a time, lv_pcap last
+cd /root        # a writable directory OUTSIDE the media: the transcripts land in ./r770-evidence
+sudo <media>/<bundle>/kit/scripts/r770-phase3-run.sh check     # read-only: identity, discard support, fstab, the plan
+sudo <media>/<bundle>/kit/scripts/r770-phase3-run.sh apply     # grow /var, then one volume at a time, lv_pcap last
 ```
 
+Both refuse to start when the transcript would land inside the bundle (the
+bundle's verifier fails on any file its manifest does not list) or could not
+be written at all.
+
 Read `check`'s plan before `apply`: every line must be `GROW`, `CREATE` or
-`SKIP`, and none `REFUSE`. `apply` stops at the first failure and prints the
+`SKIP`, and none `REFUSE` (a missing `mkfs` tool shows here, as a refusal for each volume that needs it). `apply` stops at the first failure and prints the
 undo for that volume. Growing `/var` cannot be undone online. Add `--fstrim`
 only when `check` showed the virtual disk advertises discard. Both write a
 transcript under `r770-evidence/`.
