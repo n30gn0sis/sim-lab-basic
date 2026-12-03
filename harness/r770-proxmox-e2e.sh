@@ -91,6 +91,15 @@
 #                      aid: the sizes are then not the R770's. Without it the
 #                      scripts run unscaled and refuse a volume group too
 #                      small for the layout
+#   --pool-limit PCT   provision, deploy, all: refuse to go on when the
+#                      storage's use on the Proxmox host (the % column of
+#                      `pvesm status`) is over PCT, a whole number from 1 to
+#                      99. Judged before the clone and again before the
+#                      bundle is pushed, the two steps that fill a thin pool.
+#                      No default: without it the pool's use is not judged.
+#                      A figure that cannot be read is a refusal, not a pass.
+#                      deploy takes the storage from --storage, or from the
+#                      run marker provision wrote
 #   --yes / --non-interactive / --dry-run   as everywhere in the kit
 #
 #   0  done · 2  done with warnings · 1  refused or failed
@@ -174,6 +183,7 @@ PVE_ALIAS="r770-e2e-pve"       # the hypervisor's Host in the per-run ssh config
 GUEST_EVIDENCE="/var/tmp/r770-e2e-evidence"
 VERIFY_OUT="/var/tmp/r770-e2e-verify"        # r770-validate.sh --out, as agreed for #2
 GUEST_CONF="/etc/lab/install.conf"
+POOL_LIMIT=""                   # --pool-limit: empty means the storage's use is never judged
 STORAGE_SCALE=""                # --storage-scale: empty means the storage scripts run unscaled
 STORAGE_DIR="/var/tmp/r770-e2e-storage"      # where the bundle's storage scripts land in the guest
 STORAGE_VG="ubuntu-vg0"
@@ -337,6 +347,20 @@ pv_proposed() {
     echo "qm set $VMID --tags $TAG --net0 virtio,bridge=$BRIDGE --ipconfig0 $(ipconfig) --nameserver $NAMESERVER --searchdomain $SEARCHDOMAIN --ciuser $GUEST_USER --sshkeys $SSHKEYS --$MEDIA_SLOT $STORAGE:$MEDIA_SIZE,serial=$MEDIA_SERIAL"
     echo "qm start $VMID   (after every NIC's bridge is proven host-only)"
 }
+# pool_guard <storage> <what-comes-next> — the operator's limit on the
+# storage's use, read on the hypervisor. Says nothing without --pool-limit.
+pool_guard() {
+    [ -n "$POOL_LIMIT" ] || return 0
+    local used
+    used=$(pve pvesm status --storage "$1" 2>/dev/null | awk -v s="$1" 'NR > 1 && $1 == s { print $NF }')
+    used=${used%\%}
+    [[ "$used" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
+        || die "--pool-limit $POOL_LIMIT was given, but the use of storage $1 could not be read on $PVE (pvesm status --storage $1) — refusing to $2 without the figure"
+    if awk -v u="$used" -v l="$POOL_LIMIT" 'BEGIN { exit !(u > l) }'; then
+        die "storage $1 is ${used}% used, over --pool-limit ${POOL_LIMIT}% — refusing to $2; free space on it, or raise the limit if that is your decision"
+    fi
+    pass "storage $1 is ${used}% used (--pool-limit ${POOL_LIMIT}%)"
+}
 cmd_provision() {
     local host out vols nets b ci_rc deadline
     banner "provision — full clone of template $TEMPLATE as VM $VMID"
@@ -355,6 +379,7 @@ cmd_provision() {
     pass "VMID $VMID is free on the cluster"
     pve pvesm status --storage "$STORAGE" >/dev/null 2>&1 || die "storage '$STORAGE' is not active on $NODE (pvesm status)"
     pass "storage $STORAGE is active"
+    pool_guard "$STORAGE" "clone onto it"
     vols=$(pve pvesm list "$STORAGE" --vmid "$VMID" 2>&1)         || die "cannot list storage $STORAGE's volumes on $PVE (pvesm list failed: $(printf '%s' "$vols" | head -1)) — refusing to clone without knowing what VMID $VMID already owns there"
     out=$(printf '%s
 ' "$vols" | awk 'NR > 1 && NF { print $1 }')
@@ -640,7 +665,7 @@ read_install_conf() {  # the operator's file, minus comments; BUNDLE/MEDIA/DEVIC
 }
 
 cmd_deploy() {
-    local b name kb dev size fsrc=0 fstype label inst rc pushed
+    local b name kb dev size fsrc=0 fstype label inst rc pushed st
     banner "deploy — the bundle onto VM $VMID's media disk, then the kit's installer"
     b=$(bundle_dir "$BUNDLE") || exit 1
     name=$(basename "$b")
@@ -648,6 +673,12 @@ cmd_deploy() {
     pass "bundle $name and install.conf read"
     installer_env_said
     owned
+    if [ -n "$POOL_LIMIT" ]; then
+        st=$STORAGE; [ -n "$st" ] || st=$(sed -n 2p "$(marker)" 2>/dev/null)
+        [[ "$st" =~ ^[A-Za-z][A-Za-z0-9_-]*$ ]] \
+            || die "--pool-limit was given, but deploy does not know which storage to judge: give --storage, or deploy a clone whose run marker names it (provision writes it)"
+        pool_guard "$st" "push the bundle onto the clone's media disk"
+    fi
     guest_init
     inst="$MEDIA_MNT/$name/kit/scripts/r770-install.sh"
     # The push marker sits on the media BESIDE the bundle, never inside it: the
@@ -924,6 +955,7 @@ while [ $# -gt 0 ]; do
         --mem-floor)      MEM_FLOOR="${2:-}"; [ -n "$MEM_FLOOR" ] || MEM_FLOOR=0; shift ;;
         --abort-silent)   ABORT_SILENT="${2:-}"; [ -n "$ABORT_SILENT" ] || ABORT_SILENT=0; shift ;;
         --installer-env)  INSTALLER_ENV_ARGS+=("${2:-}"); shift ;;
+        --pool-limit)     POOL_LIMIT="${2:-}"; [ -n "$POOL_LIMIT" ] || POOL_LIMIT=0; shift ;;
         --storage-scale)  STORAGE_SCALE="${2:-}"; [ -n "$STORAGE_SCALE" ] || STORAGE_SCALE=0; shift ;;
         -*)               common_flag "$1" || die "unknown option: $1 (try --help)" ;;
         *)                die "unexpected argument: $1 (try --help)" ;;
@@ -957,6 +989,7 @@ valid --mem-timeout "$MEM_TIMEOUT" '^[1-9][0-9]{0,3}$'
 valid --mem-floor "$MEM_FLOOR" '^[1-9][0-9]{0,6}$'
 valid --abort-silent "$ABORT_SILENT" '^[1-9][0-9]{0,2}$'
 valid --storage-scale "$STORAGE_SCALE" '^[1-9][0-9]?$'
+valid --pool-limit "$POOL_LIMIT" '^[1-9][0-9]?$'
 installer_env_check
 [ -n "$TEMPLATE" ] && [ "$TEMPLATE" = "$VMID" ] && die "--vmid and --template-vmid are the same — the template is never a clone target"
 case "$SUB" in provision|storage|deploy|verify|teardown|all) ;; *) die "unknown subcommand: $SUB (try --help)" ;; esac
@@ -983,6 +1016,7 @@ case "$SUB" in provision|all)
     esac ;; esac
 case "$SUB" in provision|storage|deploy|verify|all) need_arg --guest-ip "$GUEST_IP"; need_arg --guest-user "$GUEST_USER" ;; esac
 case "$SUB" in storage) need_arg --bundle "$BUNDLE" ;; esac
+[ -z "$POOL_LIMIT" ] || case "$SUB" in provision|deploy|all) ;; *) die "--pool-limit is for provision, deploy and all, not $SUB" ;; esac
 [ -z "$STORAGE_SCALE" ] || case "$SUB" in storage|all) ;; *) die "--storage-scale is for storage (and all), not $SUB" ;; esac
 case "$SUB" in deploy|all) need_arg --bundle "$BUNDLE"; need_arg --install-conf "$INSTALL_CONF"; need_arg --media-mnt "$MEDIA_MNT" ;; esac
 kit_init "r770-proxmox-e2e"

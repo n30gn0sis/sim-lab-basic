@@ -34,7 +34,9 @@ if [ "$tgt" = r770-e2e-pve ]; then
                                       id=${cmd##* }
                                       if [ -f "$S/vm.conf" ] || [ "$id" = "${TAKEN:-}" ]; then echo "400 Parameter verification failed. vmid: VM $id already exists" >&2; exit 2; fi
                                       echo "$id" ;;
-        "pvesm status --storage "*)   exit "${STORAGE_RC:-0}" ;;
+        "pvesm status --storage "*)   [ "${STORAGE_RC:-0}" = 0 ] || exit "$STORAGE_RC"   # POOL_USED: the % column; POOL_BLANK: no row
+                                      echo "Name Type Status Total Used Available %"
+                                      [ "${POOL_BLANK:-0}" = 1 ] || echo "${cmd##* } lvmthin active 1000 64 936 ${POOL_USED:-6.44}%" ;;
         "pvesm list "*)               [ "${PVESM_LIST_RC:-0}" = 0 ] || { echo "storage does not exist" >&2; exit "$PVESM_LIST_RC"; }
                                       echo "Volid Format Type Size VMID"
                                       [ "${ORPHAN:-0}" = 1 ] && echo "local-lvm:vm-9771-disk-7 raw images 1073741824 9771"
@@ -1195,4 +1197,78 @@ INST='/mnt/r770-media/bundle-fixture/kit/scripts/r770-install.sh'
     [[ "$output" == *"r770-phase3-run.sh check"* ]]
     run changed; [ "$status" -ne 0 ]
     ! grep -q 'lab@' "$STUB_LOG"
+}
+
+# ── the thin-pool guard: the operator's limit, no default ───────────────────
+
+@test "pool guard: without --pool-limit nothing is judged and nothing about it is said" {
+    POOL_USED=99.9 run e2e provision "${PV[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" != *"pool-limit"* && "$output" != *"% used"* ]]
+    own_vm
+    POOL_USED=99.9 run e2e deploy "${DP[@]}"
+    [[ "$output" != *"pool-limit"* && "$output" != *"% used"* ]]
+}
+
+@test "pool guard: provision under the limit says the figure and clones" {
+    POOL_USED=6.44 run e2e provision "${PV[@]}" --pool-limit 70
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" == *"PASS  storage local-lvm is 6.44% used (--pool-limit 70%)"* ]]
+    grep -q 'pve qm clone 9000 9771' "$STUB_LOG"
+}
+
+@test "pool guard: provision over the limit is refused before the gate; at the limit it goes on" {
+    POOL_USED=70.01 run e2e provision "${PV[@]}" --pool-limit 70
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"storage local-lvm is 70.01% used, over --pool-limit 70%"* ]]
+    [[ "$output" != *"GATE"* ]]
+    run changed; [ "$status" -ne 0 ]
+    [ ! -e "$MARKER" ]
+    POOL_USED=70.00 run e2e provision "${PV[@]}" --pool-limit 70
+    [ "$status" -eq 0 ]
+}
+
+@test "pool guard: a figure that cannot be read is a refusal, never a pass" {
+    POOL_BLANK=1 run e2e provision "${PV[@]}" --pool-limit 70
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"could not be read"* ]]
+    run changed; [ "$status" -ne 0 ]
+}
+
+@test "pool guard: deploy reads the storage from the run marker and refuses over the limit before anything is pushed" {
+    own_vm; echo local-lvm >> "$MARKER"
+    POOL_USED=81 run e2e deploy "${DP[@]}" --pool-limit 80
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"storage local-lvm is 81% used, over --pool-limit 80%"* ]]
+    grep -q 'pvesm status --storage local-lvm' "$STUB_LOG"
+    run guest_calls; [ "$status" -ne 0 ]
+    : > "$STUB_LOG"
+    POOL_USED=12 run e2e deploy "${DP[@]}" --pool-limit 80
+    echo "$output"; [ "$status" -eq 2 ] || [ "$status" -eq 0 ]
+    [[ "$output" == *"PASS  storage local-lvm is 12% used (--pool-limit 80%)"* ]]
+    grep -q 'r770-install.sh run' "$STUB_LOG"
+}
+
+@test "pool guard: deploy with a limit and no storage to judge is refused" {
+    own_vm      # this marker has no second line, and --storage is not given
+    run e2e deploy "${DP[@]}" --pool-limit 80
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"--pool-limit"*"--storage"* ]]
+    run guest_calls; [ "$status" -ne 0 ]
+}
+
+@test "pool guard: all judges before provision and again before deploy" {
+    run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media --pool-limit 70
+    echo "$output"; [ "$status" -eq 0 ]
+    [ "$(grep -c 'PASS  storage local-lvm is 6.44% used' <<< "$output")" -eq 2 ]
+}
+
+@test "pool guard: --pool-limit takes 1 to 99 and only where a clone or a deploy happens" {
+    for v in 0 100 7.5 abc 070; do
+        run e2e provision "${PV[@]}" --pool-limit "$v"
+        [ "$status" -eq 1 ]; [[ "$output" == *"--pool-limit"* ]]
+    done
+    run e2e teardown "${TD[@]}" --pool-limit 70
+    [ "$status" -eq 1 ]; [[ "$output" == *"--pool-limit is for"* ]]
+    ! grep -q '^ssh' "$STUB_LOG"
 }
