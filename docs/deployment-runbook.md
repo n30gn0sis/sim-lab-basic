@@ -897,6 +897,15 @@ listed below from vendor data (`cicustom vendor=`): one volume group on the
 data disk with serial `r770e2edata`, plus `/var/lib/containerd`, as in the
 2026-11-10 rehearsal.
 
+`template --layout r770` builds the other kind of template, for rehearsing
+the R770's storage step. Its clones boot with only the volume group
+`ubuntu-vg0` on the data disk and a 1 GiB stand-in `lv-var` mounted at
+`/mnt/lv-var-standin`; the eight volumes are then made on the clone by
+`scripts/r770-phase3-run.sh`, as on the R770. `/var` stays on the clone's
+root disk. A template has one layout for its whole life: to change it, remove
+the template (`qm destroy <T> --purge 1`, with no clone of it still wanted)
+and build it again.
+
 - [ ] A **template VM** (`template: 1`) of Ubuntu 24.04 with a cloud-init
       drive. It must already carry what the import preflight demands of the
       R770: `/var/lib/docker`, `/data/pcap`, `/data/index`, `/data/staging`,

@@ -366,6 +366,83 @@ changes() { grep -E '^(qm (create|set|disk|template)|ifup) ' "$STUB_LOG"; }
     [ "$total" -le 100 ]
 }
 
+# ── template --layout: who makes the clone's volumes ────────────────────────
+# rehearsed (the default): cloud-init lays out nine volumes, as every record
+# before December 2026 ran. r770: cloud-init makes only the volume group the
+# R770 has and a small stand-in lv-var, and the kit's storage scripts make the
+# rest on the clone, as they will on the R770.
+
+@test "without --layout the vendor data and the qm calls are the rehearsed ones, byte for byte" {
+    hostonly vmbr9
+    run prep template "${TP[@]}"
+    [ "$status" -eq 0 ]
+    diff "$SNIP" "$BATS_TEST_DIRNAME/fixtures/r770-e2e-vendor.yaml"
+    grep '^qm ' "$STUB_LOG" > "$BATS_TEST_TMPDIR/default"
+    rm -f "$SNIP" "$S/vm-9000.conf"; : > "$STUB_LOG"
+    run prep template "${TP[@]}" --layout rehearsed
+    [ "$status" -eq 0 ]
+    diff "$SNIP" "$BATS_TEST_DIRNAME/fixtures/r770-e2e-vendor.yaml"
+    grep '^qm ' "$STUB_LOG" | diff - "$BATS_TEST_TMPDIR/default"
+}
+
+@test "--layout r770: the clone gets ubuntu-vg0 and a stand-in lv-var, and none of the lab's volumes" {
+    hostonly vmbr9
+    R="$ROOT/var/lib/vz/snippets/r770-e2e-vendor-r770.yaml"
+    run prep template "${TP[@]}" --layout r770
+    echo "$output"; [ "$status" -eq 0 ]
+    [ -f "$R" ]; [ ! -e "$SNIP" ]
+    head -1 "$R" | grep -q '^#cloud-config$'
+    grep -q -- '--cicustom vendor=local:snippets/r770-e2e-vendor-r770.yaml' "$STUB_LOG"
+    grep -q -- '--scsi1 local-lvm:460,serial=r770e2edata' "$STUB_LOG"
+    # the script cloud-init runs: valid bash, one volume group, one volume
+    sed -n '/^      #!\/bin\/bash$/,/^runcmd:/p' "$R" | sed '$d' | sed 's/^      //' > "$BATS_TEST_TMPDIR/layout.sh"
+    bash -n "$BATS_TEST_TMPDIR/layout.sh"
+    grep -q 'vg=ubuntu-vg0' "$BATS_TEST_TMPDIR/layout.sh"
+    [ "$(grep -c 'lvcreate' "$BATS_TEST_TMPDIR/layout.sh")" -eq 1 ]
+    grep -q 'lvcreate .*-n lv-var -L 1G' "$BATS_TEST_TMPDIR/layout.sh"
+    grep -q 'mkfs.ext4' "$BATS_TEST_TMPDIR/layout.sh"
+    grep -q '/mnt/lv-var-standin' "$BATS_TEST_TMPDIR/layout.sh"
+    for m in $(sed -n 's/^LVS="\(.*\)"$/\1/p' "$BATS_TEST_DIRNAME/../scripts/r770-import-bundle.sh") /var/lib/containerd; do
+        ! grep -q -- "$m" "$R" || { echo "the r770 layout names $m"; false; }
+    done
+    ! grep -q 'r770e2e ' "$R"
+    [[ "$output" == *"layout r770"* ]]
+}
+
+@test "--layout r770 does not warn about the rehearsed data size" {
+    hostonly vmbr9
+    run prep template "${TP[@]}" --layout r770 --data-size 200
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" != *"under the rehearsed"* ]]
+}
+
+@test "--layout refuses any other value before anything runs" {
+    hostonly vmbr9
+    for v in R770 phase3 "" "r770 x"; do
+        run prep template "${TP[@]}" --layout "$v"
+        [ "$status" -eq 1 ]; [[ "$output" == *"--layout"* ]]
+    done
+    run changes; [ "$status" -ne 0 ]
+    [ ! -s "$STUB_LOG" ]
+}
+
+@test "a rerun asking for the layout the existing template does not have FAILs and changes nothing" {
+    hostonly vmbr9
+    printf 'ciupgrade: 0\ncicustom: vendor=local:snippets/r770-e2e-vendor.yaml\ndescription: r770-e2e-template\nide2: local-lvm:vm-9000-cloudinit,media=cdrom\ntemplate: 1\n' > "$S/vm-9000.conf"
+    run prep template "${TP[@]}" --layout r770
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  template 9000 was built with layout rehearsed"*"--layout r770"* ]]
+    run changes; [ "$status" -ne 0 ]
+    [ ! -e "$ROOT/var/lib/vz/snippets/r770-e2e-vendor-r770.yaml" ]
+    run prep template "${TP[@]}"
+    [ "$status" -eq 0 ]; [[ "$output" == *"layout rehearsed"* ]]
+    sed -i 's/r770-e2e-vendor.yaml/r770-e2e-vendor-r770.yaml/' "$S/vm-9000.conf"
+    run prep template "${TP[@]}"
+    [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  template 9000 was built with layout r770"* ]]
+    run prep template "${TP[@]}" --layout r770
+    [ "$status" -eq 0 ]
+}
+
 @test "template under the rehearsed data size is a WARN, not a refusal" {
     hostonly vmbr9
     run prep template "${TP[@]}" --data-size 200
