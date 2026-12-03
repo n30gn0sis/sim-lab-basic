@@ -65,6 +65,31 @@ lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT      # identify the media — never a
 
 ---
 
+## Step S — storage, before the installer  *(GATED: it creates filesystems)*
+
+The import preflight refuses a host without the storage layout's eight mounts.
+On the R770 they are made once, by the two storage scripts the bundle carries
+in `kit/scripts/`. Neither names a block device: both act only inside the
+volume group `ubuntu-vg0`.
+
+```bash
+cd /mnt/bundle/bundle-YYYYMMDD/kit
+sudo ./scripts/r770-phase3-run.sh check     # read-only: identity, discard support, fstab, the plan
+sudo ./scripts/r770-phase3-run.sh apply     # grow /var, then one volume at a time, lv_pcap last
+```
+
+Read `check`'s plan before `apply`: every line must be `GROW`, `CREATE` or
+`SKIP`, and none `REFUSE`. `apply` stops at the first failure and prints the
+undo for that volume. Growing `/var` cannot be undone online. Add `--fstrim`
+only when `check` showed the virtual disk advertises discard. Both write a
+transcript under `r770-evidence/`.
+
+This step has not been run on the R770. Its first rehearsal on real LVM is
+the Proxmox probe run of
+`docs/superpowers/specs/2026-12-01-phase3-in-rehearsal-design.md`.
+
+---
+
 ## The installer: one run, from the media to a proven lab
 
 Every bundle cut since 2026-10 carries this kit at `kit/` (manifest-covered,

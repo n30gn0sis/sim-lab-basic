@@ -1,0 +1,377 @@
+#!/usr/bin/env bats
+#
+# r770-storage-apply.sh writes filesystems on the R770, so what matters most
+# here is the refusals: every one of them must exit non-zero and change nothing.
+#
+# LVM, blkid, findmnt, mount and systemctl are all stubs backed by a state
+# directory ($S). The script sees ONLY the stubs plus a fixed list of real
+# tools, so a real LVM on the test host can never answer for the fake VG.
+#
+#   $S/vg_size, $S/vg_free    GiB, as vgs --units g --nosuffix prints them
+#   $S/lv/<name>              "<size_GiB> <fs>"   (fs empty until mkfs)
+#   $S/mounted                one mount point per line
+#   $S/verify_rc              exit code for `findmnt --verify` before any append (default 0)
+#   $S/verify_new_rc          exit code for `findmnt --verify` once the new UUID= line is present
+#   $S/lvcreate_rc, $S/lvextend_rc   exit code for those commands (default 0)
+#   $S/mount_rc               exit code for `mount` (default 0)
+#   $S/mount_noop             if present, `mount` exits 0 but records nothing (simulates nofail)
+#   $S/calls                  every mutating call, one per line
+
+setup() {
+    SCRIPT="$BATS_TEST_DIRNAME/../scripts/r770-storage-apply.sh"
+    BIN="$BATS_TEST_TMPDIR/bin"; REAL="$BATS_TEST_TMPDIR/real"
+    export S="$BATS_TEST_TMPDIR/state"
+    export STORAGE_ROOT="$BATS_TEST_TMPDIR/root"
+    export STORAGE_FSTAB="$BATS_TEST_TMPDIR/fstab"
+    export FAKE_UID=0
+    export KIT_NO_TEE=1
+    mkdir -p "$BIN" "$REAL" "$S/lv" "$STORAGE_ROOT"
+    for t in bash env awk sed grep tr cat cp mv mkdir ls date head tail rm cmp dirname hostname tee wc; do
+        p=$(command -v "$t" 2>/dev/null) && ln -sf "$p" "$REAL/$t"
+    done
+    TEST_PATH="$BIN:$REAL"
+
+    # A VG shaped like discovery found it (GiB), lv-var 6G.
+    echo 7153 > "$S/vg_size"; echo 7004 > "$S/vg_free"
+    echo "6 ext4" > "$S/lv/lv-var"
+    printf '%s\n' \
+        '/dev/disk/by-id/dm-uuid-LVM-root / ext4 defaults 0 1' \
+        '/dev/disk/by-id/dm-uuid-LVM-var /var ext4 defaults 0 1' > "$STORAGE_FSTAB"
+    cp "$STORAGE_FSTAB" "$BATS_TEST_TMPDIR/fstab.orig"
+
+    stub id        'echo "$FAKE_UID"'
+    stub vgs       'case "$*" in *vg_size*) echo "  $(cat "$S/vg_size").00";; *vg_free*) echo "  $(cat "$S/vg_free").00";; *) [ -f "$S/vg_size" ];; esac'
+    stub lvs       'for a; do t=$a; done; f="$S/lv/${t#*/}"; [ -f "$f" ] || exit 5; read -r sz _ < "$f"; echo "  ${sz}.00"'
+    stub blkid     'k=$2; for a; do d=$a; done; n=${d##*/}; f="$S/lv/$n"; [ -f "$f" ] || exit 2; read -r _ fs < "$f"; [ -n "$fs" ] || exit 2; if [ "$k" = UUID ]; then echo "uuid-$n"; else echo "$fs"; fi'
+    stub lvcreate  'echo "lvcreate $*" >> "$S/calls"; rc="$(cat "$S/lvcreate_rc" 2>/dev/null || echo 0)"; [ "$rc" -eq 0 ] || exit "$rc"; while [ $# -gt 0 ]; do case $1 in -n) n=$2; shift;; -L) l=${2%G}; shift;; esac; shift; done; echo "$l" > "$S/lv/$n"'
+    stub mkfs.xfs  'echo "mkfs.xfs $*" >> "$S/calls"; n=${1##*/}; read -r sz _ < "$S/lv/$n"; echo "$sz xfs" > "$S/lv/$n"'
+    stub mkfs.ext4 'echo "mkfs.ext4 $*" >> "$S/calls"; n=${1##*/}; read -r sz _ < "$S/lv/$n"; echo "$sz ext4" > "$S/lv/$n"'
+    stub lvextend  'echo "lvextend $*" >> "$S/calls"; rc="$(cat "$S/lvextend_rc" 2>/dev/null || echo 0)"; [ "$rc" -eq 0 ] || exit "$rc"; echo "50 ext4" > "$S/lv/lv-var"'
+    stub systemctl 'echo "systemctl $*" >> "$S/calls"'
+    stub chattr    'echo "chattr $*" >> "$S/calls"'
+    stub mount     'echo "mount $*" >> "$S/calls"; rc="$(cat "$S/mount_rc" 2>/dev/null || echo 0)"; if [ "$rc" -eq 0 ] && [ ! -f "$S/mount_noop" ]; then for a; do t=$a; done; echo "$t" >> "$S/mounted"; fi; exit "$rc"'
+    stub findmnt   'if [ "$1" = --verify ]; then
+        rc="$(cat "$S/verify_rc" 2>/dev/null || echo 0)"
+        if [ "$rc" -ne 0 ]; then echo "[E] fake verify error"; exit "$rc"; fi
+        shift 2; tabfile="$1"
+        if [ -n "$tabfile" ] && grep -qF "UUID=uuid-" "$tabfile"; then
+            rc="$(cat "$S/verify_new_rc" 2>/dev/null || echo 0)"
+            if [ "$rc" -ne 0 ]; then echo "[E] fake verify error"; exit "$rc"; fi
+        fi
+        exit 0
+    fi
+    for a; do t=$a; done
+    grep -qxF "$t" "$S/mounted" 2>/dev/null || exit 1
+    echo "$t"'
+}
+
+stub() {  # stub <name> <body>
+    printf '#!/usr/bin/env bash\n%s\n' "$2" > "$BIN/$1"
+    chmod +x "$BIN/$1"
+}
+
+apply_script() { PATH="$TEST_PATH" "$SCRIPT" "$@"; }
+
+no_mutations() { [ ! -s "$S/calls" ] || { cat "$S/calls"; false; }; }
+
+fstab_unchanged() { cmp "$STORAGE_FSTAB" "$BATS_TEST_TMPDIR/fstab.orig"; }
+
+# ── plan mode ────────────────────────────────────────────────────────────────
+
+@test "plan on the discovered VG proposes the grow and all eight LVs, changes nothing" {
+    run apply_script --plan
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"GROW    lv-var"* ]]
+    [ "$(grep -c '^CREATE  ' <<< "$output")" -eq 8 ]
+    [[ "$output" == *"lvcreate --yes --wipesignatures y -n lv_pcap -L 3328G ubuntu-vg0"* ]]
+    no_mutations
+    fstab_unchanged
+}
+
+@test "no arguments means --plan" {
+    run apply_script
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"== storage plan"* ]]
+    no_mutations
+}
+
+@test "plan refuses when the layout would breach the 5% reserve floor" {
+    echo 6500 > "$S/vg_free"
+    run apply_script --plan
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"reserve floor"* ]]
+    no_mutations
+}
+
+# ── refusals common to every mode ────────────────────────────────────────────
+
+@test "refuses to run as a non-root user" {
+    FAKE_UID=1000 run apply_script --plan
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"must run as root"* ]]
+    no_mutations
+}
+
+@test "refuses when the VG is absent" {
+    rm "$S/vg_size"
+    run apply_script --plan
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"VG ubuntu-vg0 not found"* ]]
+}
+
+@test "refuses an unknown argument" {
+    run apply_script --frobnicate
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"unknown argument"* ]]
+}
+
+# ── layout drift guard ───────────────────────────────────────────────────────
+# The table in the script owns the layout. The import preflight demands a
+# mount for each of its rows, by its own list; this keeps the two in step.
+
+@test "the layout's mount points are exactly the import preflight's volumes" {
+    want="$(sed -n 's/^LVS="\(.*\)"$/\1/p' "$BATS_TEST_DIRNAME/../scripts/r770-import-bundle.sh" | tr ' ' '\n' | sort)"
+    have="$(sed -n '/^LAYOUT="/,/^"$/p' "$SCRIPT" | awk 'NF == 4 {print $4}' | sort)"
+    echo "import:"; echo "$want"; echo "layout:"; echo "$have"
+    [ "$(wc -l <<< "$have")" -eq 8 ]
+    [ "$want" = "$have" ]
+}
+
+@test "--help prints the header and changes nothing" {
+    run apply_script --help
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"--grow-var"* ]]
+    [[ "$output" != *"set -uo pipefail"* ]]
+    no_mutations
+}
+
+# ── --apply --lv ─────────────────────────────────────────────────────────────
+
+@test "--apply needs --lv" {
+    run apply_script --apply
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"--apply needs --lv NAME"* ]]
+    no_mutations
+}
+
+@test "--apply refuses a name that is not in the layout" {
+    run apply_script --apply --lv lv_bogus
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no LV named 'lv_bogus'"* ]]
+    no_mutations
+}
+
+@test "--apply creates exactly one LV, one fstab line, and mounts it" {
+    run apply_script --apply --lv lv_work
+    echo "$output"; cat "$S/calls"
+    [ "$status" -eq 0 ]
+    [ "$(grep -c '^lvcreate ' "$S/calls")" -eq 1 ]
+    grep -qxF 'lvcreate --yes --wipesignatures y -n lv_work -L 200G ubuntu-vg0' "$S/calls"
+    grep -qxF 'mkfs.xfs /dev/ubuntu-vg0/lv_work' "$S/calls"
+    grep -qxF "chattr +i $STORAGE_ROOT/srv/work" "$S/calls"
+    grep -qxF 'mount --fstab '"$STORAGE_FSTAB"' /srv/work' "$S/calls"
+    [ "$(grep -n '^chattr +i' "$S/calls" | cut -d: -f1)" -lt "$(grep -n '^mount ' "$S/calls" | cut -d: -f1)" ]
+    [ "$(diff "$BATS_TEST_TMPDIR/fstab.orig" "$STORAGE_FSTAB" | grep -c '^>')" -eq 1 ]
+    tail -1 "$STORAGE_FSTAB" | grep -qxF 'UUID=uuid-lv_work /srv/work xfs noatime,nofail 0 2'
+    [ -d "$STORAGE_ROOT/srv/work" ]
+    ls "$STORAGE_FSTAB".pre-lv_work-* >/dev/null
+    [[ "$output" == *"DONE    lv_work"* ]]
+}
+
+@test "--apply refuses before lvcreate when the mkfs tool is missing" {
+    rm "$BIN/mkfs.xfs"
+    run apply_script --apply --lv lv_pcap
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"REFUSE"*"mkfs.xfs"* ]]
+    no_mutations; fstab_unchanged
+}
+
+@test "lv_docker gets ext4" {
+    run apply_script --apply --lv lv_docker
+    [ "$status" -eq 0 ]
+    grep -qxF 'mkfs.ext4 /dev/ubuntu-vg0/lv_docker' "$S/calls"
+    tail -1 "$STORAGE_FSTAB" | grep -qxF 'UUID=uuid-lv_docker /var/lib/docker ext4 noatime,nofail 0 2'
+}
+
+@test "a re-run after success is a no-op" {
+    apply_script --apply --lv lv_work
+    : > "$S/calls"
+    run apply_script --apply --lv lv_work
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"SKIP    lv_work — already applied"* ]]
+    no_mutations
+}
+
+@test "a pre-existing fstab error refuses before anything is created" {
+    echo 1 > "$S/verify_rc"
+    run apply_script --apply --lv lv_work
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"does not pass findmnt --verify"* ]]
+    [[ "$output" == *"        [E] fake verify error"* ]]
+    ! grep -q '^lvcreate ' "$S/calls"
+    fstab_unchanged
+}
+
+@test "a verify failure on the new line restores fstab and names the lvremove" {
+    echo 1 > "$S/verify_new_rc"
+    run apply_script --apply --lv lv_work
+    echo "$output"
+    [ "$status" -eq 1 ]
+    fstab_unchanged
+    [[ "$output" == *"restored from"* ]]
+    [[ "$output" == *"lvremove ubuntu-vg0/lv_work"* ]]
+    [[ "$output" == *"        [E] fake verify error"* ]]
+    ! grep -q '^mount ' "$S/calls"
+}
+
+@test "a mount failure restores fstab and names the lvremove" {
+    echo 32 > "$S/mount_rc"
+    run apply_script --apply --lv lv_work
+    echo "$output"
+    [ "$status" -eq 1 ]
+    fstab_unchanged
+    [[ "$output" == *"restored from"* ]]
+    [[ "$output" == *"lvremove ubuntu-vg0/lv_work"* ]]
+    grep -qxF "chattr -i $STORAGE_ROOT/srv/work" "$S/calls"
+}
+
+@test "mount returning 0 with nothing mounted (nofail) rolls back" {
+    touch "$S/mount_noop"
+    run apply_script --apply --lv lv_work
+    echo "$output"
+    [ "$status" -eq 1 ]
+    fstab_unchanged
+    [[ "$output" == *"restored from"* ]]
+    [[ "$output" == *"lvremove ubuntu-vg0/lv_work"* ]]
+}
+
+@test "lvcreate failure is FAIL, not REFUSE, and changes nothing else" {
+    echo 1 > "$S/lvcreate_rc"
+    run apply_script --apply --lv lv_work
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL"* ]]
+    [[ "$output" != *"REFUSE"* ]]
+    [[ "$output" == *"lvcreate failed — check: lvs ubuntu-vg0/lv_work (lvcreate normally cleans up after itself)"* ]]
+    fstab_unchanged
+}
+
+@test "refuses an fstab that does not end with a newline" {
+    printf '%s' "$(cat "$STORAGE_FSTAB")" > "$STORAGE_FSTAB"
+    cp "$STORAGE_FSTAB" "$BATS_TEST_TMPDIR/fstab.orig"
+    run apply_script --apply --lv lv_work
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"REFUSE"* ]]
+    [[ "$output" == *"does not end with a newline"* ]]
+    ! grep -q '^lvcreate ' "$S/calls"
+    fstab_unchanged
+}
+
+@test "refuses an existing LV of a different size" {
+    echo "100 xfs" > "$S/lv/lv_work"
+    run apply_script --apply --lv lv_work
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"exists as 100.00G xfs"* ]]
+    no_mutations
+}
+
+@test "refuses a matching LV that is not mounted (partial apply)" {
+    echo "200 xfs" > "$S/lv/lv_work"
+    run apply_script --apply --lv lv_work
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"partially applied"* ]]
+    no_mutations
+}
+
+@test "refuses a non-empty mount point" {
+    mkdir -p "$STORAGE_ROOT/srv/work"; touch "$STORAGE_ROOT/srv/work/keep"
+    run apply_script --apply --lv lv_work
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"/srv/work exists and is not empty"* ]]
+    no_mutations
+}
+
+@test "refuses a mount point that is already mounted" {
+    echo /srv/work > "$S/mounted"
+    run apply_script --apply --lv lv_work
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"already a mount point"* ]]
+    no_mutations
+}
+
+@test "refuses when fstab already has the mount point" {
+    echo 'UUID=other /srv/work xfs defaults 0 2' >> "$STORAGE_FSTAB"
+    run apply_script --apply --lv lv_work
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"already has an entry for /srv/work"* ]]
+    no_mutations
+}
+
+@test "refuses when VG free is below the LV size" {
+    echo 100 > "$S/vg_free"
+    run apply_script --apply --lv lv_work
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"VG free 100.00G < 200.00G needed"* ]]
+    no_mutations
+}
+
+# ── --grow-var ───────────────────────────────────────────────────────────────
+
+@test "--grow-var extends lv-var to 50G online, and only that" {
+    run apply_script --grow-var
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$S/calls")" = "lvextend --resizefs -L 50G ubuntu-vg0/lv-var" ]
+    fstab_unchanged
+}
+
+@test "--grow-var is a no-op once lv-var is 50G" {
+    echo "50 ext4" > "$S/lv/lv-var"
+    run apply_script --grow-var
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"SKIP    lv-var"* ]]
+    no_mutations
+}
+
+@test "--grow-var respects the reserve floor" {
+    echo 380 > "$S/vg_free"
+    run apply_script --grow-var
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"reserve floor"* ]]
+    no_mutations
+}
+
+@test "--grow-var: lvextend failure is FAIL, not REFUSE" {
+    echo 1 > "$S/lvextend_rc"
+    run apply_script --grow-var
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL"* ]]
+    [[ "$output" != *"REFUSE"* ]]
+    [[ "$output" == *"lvextend/resizefs failed — the LV may already have grown; check: lvs ubuntu-vg0/lv-var; df -h /var"* ]]
+    fstab_unchanged
+}
+
+# ── argument conflicts ───────────────────────────────────────────────────────
+
+@test "refuses more than one mode flag" {
+    run apply_script --apply --grow-var
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"REFUSE"* ]]
+    [[ "$output" == *"mutually exclusive"* ]]
+    no_mutations
+}
+
+@test "refuses --lv unless the mode is --apply" {
+    run apply_script --grow-var --lv lv_work
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"REFUSE"* ]]
+    [[ "$output" == *"--lv is only valid with --apply"* ]]
+    no_mutations
+}

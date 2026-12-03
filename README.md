@@ -5,6 +5,11 @@
 > and re-entered cleanly (`docs/rehearsals/2026-11-12-final-pass.md`). The one
 > step left is the operator's install on the real R770 with that bundle.
 > Everything deferred is listed in `docs/backlog.md`.
+>
+> **Reopened for one item (2026-12-01):** the R770's storage step.
+> `scripts/r770-storage-apply.sh` and `scripts/r770-phase3-run.sh` joined the
+> kit so the Proxmox rehearsal can run them before the R770 does
+> (`docs/superpowers/specs/2026-12-01-phase3-in-rehearsal-design.md`).
 
 Both sides of the air gap, in one clone. `staging/` builds the bundle on the
 internet-connected staging host; `scripts/` **takes the bundle onto the
@@ -126,6 +131,8 @@ need what on the box first — each step checks its own prerequisites and refuse
 | `scripts/r770-install.sh` | The offline installer: `discover` (what the host has; a template with nothing chosen), `wizard` (pick from what was found), `plan` (every gated change under `--dry-run`, in one review), `run` (import, gns3, malcolm, docs, portal, dashboards, validate, e2e; INSTALLED only when every step is clean), `status`. Ships in every bundle as `kit/scripts/r770-install.sh` |
 | `scenarios/` | Ten repeatable GNS3 scenarios built from bundled images (`client-server`, `ipsec-esp`, `ospf`, `bgp`, `dns`, `tls`, `ssh`, `s0-w1`, and `ipsec-ike` and `s1-w1-ss`, which need a bundle carrying the strongSwan image), each on the mirrored `br-lab` through two kit TAPs, the Clouds `tap-a` and `tap-b` |
 | `scripts/r770-portal-deploy.sh` | The optional front door, run after Malcolm: easy-rsa CA generated here, one three-SAN cert (`malcolm gns3 docs`.lab), vhosts (`nginx -t` before reload, probe after); serves the wiki the docs pipeline built |
+| `scripts/r770-storage-apply.sh` | The R770's storage step, run before the installer: the lab's eight logical volumes in the volume group `ubuntu-vg0`. `--plan` (the default, read-only: each volume's state and the exact commands), `--apply --lv NAME` (one volume: create, format, fstab with a backup, mount; restores fstab and names the undo when a step fails), `--grow-var` (`lv-var` to 50 GiB online). Never names a block device. Its layout table is the layout's owner, kept equal to the import preflight's list by a test |
+| `scripts/r770-phase3-run.sh` | The storage step as one sequence: `check` (read-only: identity, the storage script's hash, discard support, fstab's last byte, the plan) and `apply [--fstrim]` (grow `/var`, every volume with `lv_pcap` last, post-checks; stops at the first failure) |
 | `scripts/r770-airgap-check.sh` | Read-only posture report: no APT source, resolver, mirror, proxy, snap or pip index points outside |
 | `scripts/r770-validate.sh` | The lab's capability checks as a check · expected · observed · verdict · evidence table; SKIP with a reason, never silence |
 | `staging/` | The bundle pipeline: preflight, fetch (the pin owner), the one-command builder, and the verifier the fetch places inside every bundle. Runs on the staging host only |
