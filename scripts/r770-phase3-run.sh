@@ -5,7 +5,11 @@
 #
 # Runs ON the R770, as root, from the bundle's kit/scripts/ on the transfer
 # media, before r770-install.sh. r770-storage-apply.sh must sit beside it.
-# Keep the transcript it writes: it is the record of what was done.
+# Keep the transcript it writes: it is the record of what was done. It lands
+# under ./r770-evidence (KIT_EVIDENCE_DIR moves it), and both modes REFUSE to
+# run when that directory cannot be written or lies inside the bundle: start
+# it from a writable directory outside the media. KIT_DRY_RUN is refused by
+# apply.
 #
 #   check              read-only: identity, storage-script hash, the virtual
 #                      disk's discard support, fstab's last byte, and the
@@ -15,6 +19,10 @@
 #                      Stops at the first failure.
 #
 #   0  done · 1  refused or failed
+#
+# STORAGE_TEST_SCALE_PCT, when set, reaches r770-storage-apply.sh unchanged
+# (see its header: a rehearsal clone only, refused on the R770's volume
+# group) and is named at the top of check and apply.
 #
 # Test overrides: PHASE3_STORAGE, PHASE3_SYS, PHASE3_FSTAB.
 set -uo pipefail
@@ -36,8 +44,15 @@ refuse() { printf 'REFUSE  %s\n' "$*"; exit 1; }
 step()   { printf '\n== %s\n' "$*"; }
 show()   { printf '$ %s\n' "$*"; "$@"; }
 
+scaled() {
+    [ -n "${STORAGE_TEST_SCALE_PCT+set}" ] || return 0
+    step "scaled layout"
+    echo "STORAGE_TEST_SCALE_PCT=${STORAGE_TEST_SCALE_PCT} — a rehearsal layout, NOT the R770's; the storage script judges the value"
+}
+
 check() {
     local pv vd f
+    scaled
     step "identity"
     show hostname
     printf 'product_serial=%s\n' "$(cat "$SYS/class/dmi/id/product_serial")"
@@ -62,6 +77,7 @@ check() {
 
 apply() {
     local fstrim=$1 lv
+    scaled
     step "grow /var"
     show bash "$STORAGE" --grow-var || return 1
     for lv in "${LV_ORDER[@]}"; do
@@ -81,10 +97,16 @@ apply() {
 }
 
 case "${1:-}" in -h|--help) usage ;; esac
-kit_init "r770-phase3-run"
-# One transcript, this one: the storage script's lines arrive through it in order.
-export KIT_NO_TEE=1
 [ "$(id -u)" = 0 ] || refuse "must run as root"
+[ "$DRY" != "1" ] || [ "${1:-}" != apply ] \
+    || refuse "KIT_DRY_RUN is set, and apply has no dry run: check is the read-only mode; nothing changed"
+case "${1:-}" in check|apply)
+    why=$(transcript_dir_reason)
+    [ -z "$why" ] || refuse "the transcript cannot be kept: $why — run from a writable directory outside the bundle, or set KIT_EVIDENCE_DIR to one; nothing changed"
+    kit_init "r770-phase3-run"
+    # One transcript, this one: the storage script's lines arrive through it in order.
+    export KIT_NO_TEE=1 ;;
+esac
 case "${1:-}" in
     check)
         [ $# -eq 1 ] || refuse "check takes no arguments"

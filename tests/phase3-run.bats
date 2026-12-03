@@ -12,7 +12,7 @@ setup() {
     SCRIPT="$BATS_TEST_DIRNAME/../scripts/r770-phase3-run.sh"
     BIN="$BATS_TEST_TMPDIR/bin"; REAL="$BATS_TEST_TMPDIR/real"
     export S="$BATS_TEST_TMPDIR/state"; mkdir -p "$BIN" "$REAL" "$S"
-    for t in bash env awk sed head tail od cat basename dirname printf hostname tee wc date mkdir; do
+    for t in bash env awk sed head tail od cat basename dirname printf hostname tee wc date mkdir find cp touch; do
         p=$(command -v "$t" 2>/dev/null) && ln -sf "$p" "$REAL/$t"
     done
     TEST_PATH="$BIN:$REAL"
@@ -22,6 +22,7 @@ setup() {
     export PHASE3_STORAGE="$BATS_TEST_TMPDIR/storage.sh"
     printf '%s\n' '#!/usr/bin/env bash' \
         'echo "storage $*" >> "$S/calls"' \
+        'echo "${STORAGE_TEST_SCALE_PCT-unset}" >> "$S/scale"' \
         'if [ -f "$S/fail_on" ] && [[ " $* " == *" $(cat "$S/fail_on") "* ]]; then exit 1; fi' \
         > "$PHASE3_STORAGE"
     chmod +x "$PHASE3_STORAGE"
@@ -141,4 +142,61 @@ storage --plan"
     [[ "$output" == *"apply [--fstrim]"* ]]
     [[ "$output" != *"set -uo pipefail"* ]]
     [ ! -s "$S/calls" ]
+}
+
+@test "check and apply name the scale setting when it is set, and the storage script receives it" {
+    STORAGE_TEST_SCALE_PCT=7 run p3 check
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"== scaled layout"* ]]
+    [[ "$output" == *"STORAGE_TEST_SCALE_PCT=7"*"NOT the R770's"* ]]
+    [ "$(sort -u "$S/scale")" = 7 ]
+    STORAGE_TEST_SCALE_PCT=7 run p3 apply
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"== scaled layout"* ]]
+    [ "$(sort -u "$S/scale")" = 7 ]
+}
+
+@test "without the scale setting neither mode mentions it, and the storage script sees none" {
+    run p3 check
+    [[ "$output" != *"scaled layout"* ]]
+    run p3 apply
+    [[ "$output" != *"scaled layout"* ]]
+    [ "$(sort -u "$S/scale")" = unset ]
+}
+
+@test "the transcript is written once, in order, and the storage script is told not to write its own" {
+    unset KIT_NO_TEE; export KIT_EVIDENCE_DIR="$BATS_TEST_TMPDIR/ev"
+    printf '%s\n' '#!/usr/bin/env bash' 'echo "storage $* notee=${KIT_NO_TEE-unset}"' > "$PHASE3_STORAGE"
+    run p3 check
+    echo "$output"; [ "$status" -eq 0 ]
+    [ "$(find "$KIT_EVIDENCE_DIR" -name 'r770-*.log' | wc -l)" -eq 1 ]
+    grep -q 'storage --plan notee=1' "$KIT_EVIDENCE_DIR"/r770-phase3-run-*.log
+}
+
+@test "an evidence directory that cannot be made, or one inside the bundle, is a refusal before anything runs" {
+    unset KIT_NO_TEE; : > "$BATS_TEST_TMPDIR/file"
+    KIT_EVIDENCE_DIR="$BATS_TEST_TMPDIR/file/ev" run p3 apply
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"REFUSE"*"transcript"* ]]
+    [ ! -s "$S/calls" ]
+    B="$BATS_TEST_TMPDIR/bundle-x"; mkdir -p "$B/kit/scripts/lib"
+    cp "$SCRIPT" "$B/kit/scripts/"; cp "$BATS_TEST_DIRNAME/../scripts/lib/common.sh" "$B/kit/scripts/lib/"
+    echo abc123 > "$B/kit/KIT_COMMIT"
+    cd "$B/kit"
+    run env -u KIT_EVIDENCE_DIR PATH="$TEST_PATH" ./scripts/r770-phase3-run.sh check
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"REFUSE"*"inside the bundle"* ]]
+    [ ! -e "$B/kit/r770-evidence" ]; [ ! -s "$S/calls" ]
+}
+
+@test "KIT_DRY_RUN is refused by apply; check still runs; a non-root run writes no transcript" {
+    KIT_DRY_RUN=1 run p3 apply
+    [ "$status" -eq 1 ]; [[ "$output" == *"REFUSE"*"KIT_DRY_RUN"*"check"* ]]
+    [ ! -s "$S/calls" ]
+    KIT_DRY_RUN=1 run p3 check
+    [ "$status" -eq 0 ]
+    unset KIT_NO_TEE; export KIT_EVIDENCE_DIR="$BATS_TEST_TMPDIR/ev2"
+    FAKE_UID=1000 run p3 check
+    [ "$status" -eq 1 ]; [ ! -e "$KIT_EVIDENCE_DIR" ]
 }

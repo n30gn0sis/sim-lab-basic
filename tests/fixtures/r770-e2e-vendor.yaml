@@ -1,0 +1,38 @@
+#cloud-config
+# r770-proxmox-prep.sh vendor data: the R770's storage layout on the data disk.
+# Written by harness/r770-proxmox-prep.sh; every E2E clone runs it once.
+write_files:
+  - path: /usr/local/sbin/r770-e2e-layout
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      serial=r770e2edata vg=r770e2e
+      dev=$(lsblk -dnpo NAME,SERIAL | awk -v s="$serial" '$2 == s { print $1 }')
+      [ "$(printf '%s\n' "$dev" | grep -c .)" -eq 1 ] || { echo "r770-e2e-layout: need exactly one disk with serial $serial, found '$dev'" >&2; exit 1; }
+      if ! vgs "$vg" >/dev/null 2>&1; then
+          if blkid -p "$dev" >/dev/null 2>&1; then echo "r770-e2e-layout: $dev already holds a signature; not touched" >&2; exit 1; fi
+          pvcreate -q "$dev"; vgcreate -q "$vg" "$dev"
+      fi
+      # LV, mount point, percent of the VG: the 2026-11-10 rehearsal's proportions
+      while read -r lv mnt pct; do
+          if ! lvs "$vg/$lv" >/dev/null 2>&1; then
+              lvcreate -q -y -n "$lv" -l "${pct}%VG" "$vg"
+              mkfs.ext4 -q "/dev/$vg/$lv"
+          fi
+          mkdir -p "$mnt"
+          grep -q "^/dev/$vg/$lv " /etc/fstab || echo "/dev/$vg/$lv $mnt ext4 defaults,nofail 0 2" >> /etc/fstab
+          mountpoint -q "$mnt" || mount "$mnt"
+      done <<'LAYOUT'
+      docker /var/lib/docker 26
+      containerd /var/lib/containerd 26
+      pcap /data/pcap 8
+      index /data/index 8
+      staging /data/staging 17
+      vms /srv/vms 4
+      gns3 /srv/gns3 4
+      work /srv/work 2
+      backup /srv/backup 2
+      LAYOUT
+runcmd:
+  - [ /usr/local/sbin/r770-e2e-layout ]

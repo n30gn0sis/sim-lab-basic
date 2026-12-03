@@ -34,7 +34,9 @@ if [ "$tgt" = r770-e2e-pve ]; then
                                       id=${cmd##* }
                                       if [ -f "$S/vm.conf" ] || [ "$id" = "${TAKEN:-}" ]; then echo "400 Parameter verification failed. vmid: VM $id already exists" >&2; exit 2; fi
                                       echo "$id" ;;
-        "pvesm status --storage "*)   exit "${STORAGE_RC:-0}" ;;
+        "pvesm status --storage "*)   [ "${STORAGE_RC:-0}" = 0 ] || exit "$STORAGE_RC"   # POOL_USED: the % column; POOL_BLANK: no row
+                                      echo "Name Type Status Total Used Available %"
+                                      [ "${POOL_BLANK:-0}" = 1 ] || echo "${cmd##* } lvmthin active 1000 64 936 ${POOL_USED:-6.44}%" ;;
         "pvesm list "*)               [ "${PVESM_LIST_RC:-0}" = 0 ] || { echo "storage does not exist" >&2; exit "$PVESM_LIST_RC"; }
                                       echo "Volid Format Type Size VMID"
                                       [ "${ORPHAN:-0}" = 1 ] && echo "local-lvm:vm-9771-disk-7 raw images 1073741824 9771"
@@ -93,6 +95,16 @@ case "$cmd" in
                                               echo "MEMAVAIL_KB=${MEMAVAIL_KB:-8388608}"
                                               echo "Mem: 15991 7000 8991"; echo "4194304 123 java"
                                               echo "opensearch-1 6GiB / 16GiB 37.50%"; echo "Out of memory: Killed process 77 (java)" ;;
+    "sudo lvs --noheadings -o lv_name ubuntu-vg0")   # storage: NO_VG, LVS_HAVE (names already there)
+                                              [ "${NO_VG:-0}" = 1 ] && { echo "Volume group \"ubuntu-vg0\" not found" >&2; exit 5; }
+                                              echo "  lv-var"; for l in ${LVS_HAVE:-}; do echo "  $l"; done ;;
+    "sudo mkdir -p /var/tmp/r770-e2e-storage") mkdir -p "$S/storage" ;;
+    "sudo tar -C /var/tmp/r770-e2e-storage -xf -") mkdir -p "$S/storage"; tar -C "$S/storage" -xf - ;;
+    *"r770-phase3-run.sh check")              echo "== storage plan"; echo "CREATE  lv_pcap"; exit "${CHECK_RC:-0}" ;;
+    *"r770-phase3-run.sh apply")              echo "DONE    lv_pcap mounted at /data/pcap"; exit "${APPLY_RC:-0}" ;;
+    "findmnt -n -o SOURCE,FSTYPE,SIZE --mountpoint "*)
+                                              m=${cmd##* }; case " ${UNMOUNTED:-} " in *" $m "*) exit 1 ;; esac
+                                              echo "/dev/mapper/ubuntu--vg0-x xfs 14G" ;;
     *"pkill "*)                               [ "${PKILL_RC:-0}" = 0 ] || exit "$PKILL_RC"
                                               touch "$S/killed" ;;
     *"r770-install.sh plan "*)                exit "${PLAN_RC:-0}" ;;
@@ -128,6 +140,7 @@ fixture-key-material
     TD=(--pve pve --pve-user root --identity "$KEY" --vmid 9771)
     GU=(--pve pve --pve-user root --identity "$KEY" --vmid 9771 --guest-ip 192.0.2.10/24 --guest-user lab)
     DP=("${GU[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media)
+    ST=("${GU[@]}" --bundle "$BUNDLE")
     cd "$BATS_TEST_TMPDIR"
 }
 e2e() { kit_run "$SCRIPT" "$@"; }
@@ -137,6 +150,14 @@ own_vm() {
     printf 'name: r770-e2e-9771\nnet0: virtio=BC:24:11:00:00:09,bridge=vmbr9\ntags: r770-e2e\ndescription: r770-e2e-run=20261120150000-4242\n' > "$S/vm.conf"
     echo "${1:-running}" > "$S/state"
 }
+# kit_in_bundle — the bundle carries the kit, storage scripts included, as a real cut does
+kit_in_bundle() {
+    mkdir -p "$BUNDLE/kit/scripts/lib"
+    cp "$BATS_TEST_DIRNAME/../scripts/r770-phase3-run.sh" "$BATS_TEST_DIRNAME/../scripts/r770-storage-apply.sh" "$BUNDLE/kit/scripts/"
+    cp "$BATS_TEST_DIRNAME/../scripts/lib/common.sh" "$BUNDLE/kit/scripts/lib/"
+}
+r770_template() { echo 'cicustom: vendor=local:snippets/r770-e2e-vendor-r770.yaml' >> "$S/template.conf"; }
+guest_calls() { grep -E '^ssh .* lab@192\.0\.2\.10 ' "$STUB_LOG"; }
 changed() { grep -E 'pve qm (clone|set|start|stop|destroy) ' "$STUB_LOG"; }
 
 # ── refusals before anything is sent ────────────────────────────────────────
@@ -1015,4 +1036,248 @@ INST='/mnt/r770-media/bundle-fixture/kit/scripts/r770-install.sh'
     [ "$status" -eq 0 ]
     [[ "$output" == *"--installer-env NAME=VALUE"* && "$output" == *"MALCOLM_OS_MEM_G"* && "$output" == *"MALCOLM_LS_MEM_M"* ]]
     [[ "$output" == *"does not prove the R770's own heap sizing"* ]]
+}
+
+# ── storage: the R770's storage step on the clone, before the installer ─────
+
+@test "storage: the bundle's scripts pushed, check then apply, each of the eight mounts proven" {
+    kit_in_bundle; own_vm
+    run e2e storage "${ST[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    cmp "$S/storage/r770-phase3-run.sh" "$BUNDLE/kit/scripts/r770-phase3-run.sh"
+    cmp "$S/storage/r770-storage-apply.sh" "$BUNDLE/kit/scripts/r770-storage-apply.sh"
+    cmp "$S/storage/lib/common.sh" "$BUNDLE/kit/scripts/lib/common.sh"
+    seq=$(grep -oE 'lvs --noheadings|tar -C /var/tmp/r770-e2e-storage|r770-phase3-run.sh (check|apply)|findmnt' "$STUB_LOG" | uniq | tr '\n' ' ')
+    [ "$seq" = "lvs --noheadings tar -C /var/tmp/r770-e2e-storage r770-phase3-run.sh check r770-phase3-run.sh apply findmnt " ]
+    grep -q 'sudo env KIT_EVIDENCE_DIR=/var/tmp/r770-e2e-evidence bash /var/tmp/r770-e2e-storage/r770-phase3-run.sh check' "$STUB_LOG"
+    ! grep -q 'STORAGE_TEST_SCALE_PCT' "$STUB_LOG"
+    [ "$(grep -c '^PASS  mounted: ' <<< "$output")" -eq 8 ]
+    for m in /var/lib/docker /data/pcap /data/index /data/staging /srv/vms /srv/gns3 /srv/work /srv/backup; do
+        [[ "$output" == *"PASS  mounted: $m "* ]]
+    done
+    [[ "$output" == *"PASS  storage check: the plan has no refusal"* && "$output" == *"PASS  storage apply: every volume made"* ]]
+    # both transcripts are kept on this machine
+    grep -q 'CREATE  lv_pcap' "$KIT_EVIDENCE_DIR"/r770-proxmox-e2e-9771-storage-check-*.log
+    grep -q 'DONE    lv_pcap' "$KIT_EVIDENCE_DIR"/r770-proxmox-e2e-9771-storage-apply-*.log
+}
+
+@test "storage: the harness's mount list is the import preflight's" {
+    want=$(sed -n 's/^LVS="\(.*\)"$/\1/p' "$BATS_TEST_DIRNAME/../scripts/r770-import-bundle.sh")
+    have=$(sed -n 's/^STORAGE_MOUNTS=(\(.*\))$/\1/p' "$SCRIPT")
+    [ -n "$want" ]; [ "$want" = "$have" ]
+}
+
+@test "storage --storage-scale: the setting reaches check and apply, and is said" {
+    kit_in_bundle; own_vm
+    run e2e storage "${ST[@]}" --storage-scale 7
+    echo "$output"; [ "$status" -eq 0 ]
+    grep -q 'sudo env KIT_EVIDENCE_DIR=/var/tmp/r770-e2e-evidence STORAGE_TEST_SCALE_PCT=7 bash /var/tmp/r770-e2e-storage/r770-phase3-run.sh check' "$STUB_LOG"
+    grep -q 'STORAGE_TEST_SCALE_PCT=7 bash /var/tmp/r770-e2e-storage/r770-phase3-run.sh apply' "$STUB_LOG"
+    [[ "$output" == *"scaled to 7%"*"not the R770's"* ]]
+}
+
+@test "storage --storage-scale takes a whole percentage from 1 to 99, refused before any ssh" {
+    kit_in_bundle; own_vm
+    for v in 0 100 07 7.5 abc; do
+        run e2e storage "${ST[@]}" --storage-scale "$v"
+        [ "$status" -eq 1 ]; [[ "$output" == *"--storage-scale"* ]]
+    done
+    ! grep -q '^ssh' "$STUB_LOG"
+}
+
+@test "storage refuses a bundle without the storage scripts, before any ssh" {
+    own_vm
+    run e2e storage "${ST[@]}"
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"kit/scripts/r770-phase3-run.sh"* ]]
+    ! grep -q '^ssh' "$STUB_LOG"
+    kit_in_bundle; rm "$BUNDLE/kit/scripts/lib/common.sh"
+    run e2e storage "${ST[@]}"
+    [ "$status" -eq 1 ]; [[ "$output" == *"kit/scripts/lib/common.sh"* ]]
+    ! grep -q '^ssh' "$STUB_LOG"
+}
+
+@test "storage refuses a VM that is not this run's, and needs --bundle" {
+    kit_in_bundle
+    run e2e storage "${ST[@]}"
+    [ "$status" -eq 1 ]; [[ "$output" == *"no run marker"* ]]
+    run guest_calls; [ "$status" -ne 0 ]
+    run e2e storage "${GU[@]}"
+    [ "$status" -eq 1 ]; [[ "$output" == *"storage needs --bundle"* ]]
+}
+
+@test "storage FAILs on a clone with no ubuntu-vg0 and names the template layout" {
+    kit_in_bundle; own_vm
+    NO_VG=1 run e2e storage "${ST[@]}"
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  "*"no volume group ubuntu-vg0"*"--layout r770"* ]]
+    ! grep -q 'r770-e2e-storage' "$STUB_LOG"
+}
+
+@test "storage run twice: a clone that already holds the volumes is refused, nothing pushed, nothing run" {
+    kit_in_bundle; own_vm
+    LVS_HAVE="lv_docker lv_pcap" run e2e storage "${ST[@]}"
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"already holds lv_docker lv_pcap"* ]]
+    ! grep -q 'r770-e2e-storage' "$STUB_LOG"
+    [ ! -e "$S/storage" ]
+}
+
+@test "storage: a check that refuses stops before apply" {
+    kit_in_bundle; own_vm
+    CHECK_RC=1 run e2e storage "${ST[@]}"
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  storage check"* ]]
+    ! grep -q 'r770-phase3-run.sh apply' "$STUB_LOG"
+    ! grep -q 'findmnt' "$STUB_LOG"
+}
+
+@test "storage: a failed apply is a FAIL and the mounts are still read; a missing mount is its own FAIL" {
+    kit_in_bundle; own_vm
+    APPLY_RC=1 UNMOUNTED="/srv/gns3 /data/pcap" run e2e storage "${ST[@]}"
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  storage apply"* ]]
+    [[ "$output" == *"FAIL  not mounted: /srv/gns3"* && "$output" == *"FAIL  not mounted: /data/pcap"* ]]
+    [ "$(grep -c '^PASS  mounted: ' <<< "$output")" -eq 6 ]
+    own_vm; : > "$STUB_LOG"
+    UNMOUNTED="/srv/work" run e2e storage "${ST[@]}"
+    [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  not mounted: /srv/work"* ]]
+}
+
+@test "storage --dry-run says what it would do and reaches no guest" {
+    kit_in_bundle; own_vm
+    run e2e storage "${ST[@]}" --storage-scale 7 --dry-run
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" == *"DRY-RUN"*"r770-phase3-run.sh check"*"r770-phase3-run.sh apply"* ]]
+    [[ "$output" == *"STORAGE_TEST_SCALE_PCT=7"* ]]
+    run guest_calls; [ "$status" -ne 0 ]
+}
+
+@test "all with a rehearsed template never runs storage" {
+    kit_in_bundle
+    run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" != *"phase storage"* ]]
+    ! grep -q 'r770-phase3-run.sh\|lvs --noheadings' "$STUB_LOG"
+}
+
+@test "all with an r770 template: provision, storage, deploy, verify, teardown, in that order" {
+    kit_in_bundle; r770_template
+    run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media --storage-scale 7
+    echo "$output"; [ "$status" -eq 0 ]
+    for p in provision storage deploy verify teardown; do [[ "$output" == *"PASS  phase $p"* ]]; done
+    seq=$(grep -oE 'qm (clone|start|destroy)|r770-phase3-run.sh (check|apply)|r770-install.sh run|r770-validate.sh' "$STUB_LOG" | tr '\n' ' ')
+    [ "$seq" = "qm clone qm start r770-phase3-run.sh check r770-phase3-run.sh apply r770-install.sh run r770-validate.sh qm destroy " ]
+    grep -q 'STORAGE_TEST_SCALE_PCT=7 bash /var/tmp/r770-e2e-storage/r770-phase3-run.sh apply' "$STUB_LOG"
+}
+
+@test "all with an r770 template: a failed storage stage skips deploy and verify, and still tears down" {
+    kit_in_bundle; r770_template
+    CHECK_RC=1 run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  phase storage"* && "$output" == *"SKIP  phase deploy: storage did not finish"* ]]
+    [[ "$output" == *"SKIP  phase verify"* && "$output" == *"PASS  phase teardown"* ]]
+    ! grep -q 'r770-install.sh' "$STUB_LOG"
+    [ ! -e "$S/vm.conf" ]
+}
+
+@test "all refuses --storage-scale with a rehearsed template, before it clones" {
+    kit_in_bundle
+    run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media --storage-scale 7
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"--storage-scale"*"rehearsed"* ]]
+    run changed; [ "$status" -ne 0 ]
+    [ ! -e "$MARKER" ]
+}
+
+@test "all --dry-run with an r770 template shows the storage stage and reaches no guest" {
+    kit_in_bundle; r770_template
+    run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media --dry-run
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" == *"r770-phase3-run.sh check"* ]]
+    run changed; [ "$status" -ne 0 ]
+    ! grep -q 'lab@' "$STUB_LOG"
+}
+
+# ── the thin-pool guard: the operator's limit, no default ───────────────────
+
+@test "pool guard: without --pool-limit nothing is judged and nothing about it is said" {
+    POOL_USED=99.9 run e2e provision "${PV[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" != *"pool-limit"* && "$output" != *"% used"* ]]
+    own_vm
+    POOL_USED=99.9 run e2e deploy "${DP[@]}"
+    [[ "$output" != *"pool-limit"* && "$output" != *"% used"* ]]
+}
+
+@test "pool guard: provision under the limit says the figure and clones" {
+    POOL_USED=6.44 run e2e provision "${PV[@]}" --pool-limit 70
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" == *"PASS  storage local-lvm is 6.44% used (--pool-limit 70%)"* ]]
+    grep -q 'pve qm clone 9000 9771' "$STUB_LOG"
+}
+
+@test "pool guard: provision over the limit is refused before the gate; at the limit it goes on" {
+    POOL_USED=70.01 run e2e provision "${PV[@]}" --pool-limit 70
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"storage local-lvm is 70.01% used, over --pool-limit 70%"* ]]
+    [[ "$output" != *"GATE"* ]]
+    run changed; [ "$status" -ne 0 ]
+    [ ! -e "$MARKER" ]
+    POOL_USED=70.00 run e2e provision "${PV[@]}" --pool-limit 70
+    [ "$status" -eq 0 ]
+}
+
+@test "pool guard: a figure that cannot be read is a refusal, never a pass" {
+    POOL_BLANK=1 run e2e provision "${PV[@]}" --pool-limit 70
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"could not be read"* ]]
+    run changed; [ "$status" -ne 0 ]
+}
+
+@test "pool guard: deploy reads the storage from the run marker and refuses over the limit before anything is pushed" {
+    own_vm; echo local-lvm >> "$MARKER"
+    POOL_USED=81 run e2e deploy "${DP[@]}" --pool-limit 80
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"storage local-lvm is 81% used, over --pool-limit 80%"* ]]
+    grep -q 'pvesm status --storage local-lvm' "$STUB_LOG"
+    run guest_calls; [ "$status" -ne 0 ]
+    : > "$STUB_LOG"
+    POOL_USED=12 run e2e deploy "${DP[@]}" --pool-limit 80
+    echo "$output"; [ "$status" -eq 2 ] || [ "$status" -eq 0 ]
+    [[ "$output" == *"PASS  storage local-lvm is 12% used (--pool-limit 80%)"* ]]
+    grep -q 'r770-install.sh run' "$STUB_LOG"
+}
+
+@test "pool guard: deploy with a limit and no storage to judge is refused" {
+    own_vm      # this marker has no second line, and --storage is not given
+    run e2e deploy "${DP[@]}" --pool-limit 80
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"--pool-limit"*"--storage"* ]]
+    run guest_calls; [ "$status" -ne 0 ]
+}
+
+@test "pool guard: all judges before provision and again before deploy" {
+    run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media --pool-limit 70
+    echo "$output"; [ "$status" -eq 0 ]
+    [ "$(grep -c 'PASS  storage local-lvm is 6.44% used' <<< "$output")" -eq 2 ]
+}
+
+@test "pool guard: --pool-limit takes 1 to 99 and only where a clone or a deploy happens" {
+    for v in 0 100 7.5 abc 070; do
+        run e2e provision "${PV[@]}" --pool-limit "$v"
+        [ "$status" -eq 1 ]; [[ "$output" == *"--pool-limit"* ]]
+    done
+    run e2e teardown "${TD[@]}" --pool-limit 70
+    [ "$status" -eq 1 ]; [[ "$output" == *"--pool-limit is for"* ]]
+    ! grep -q '^ssh' "$STUB_LOG"
+}
+
+@test "all refuses, before it clones, when the template's layout cannot be read" {
+    kit_in_bundle; rm "$S/template.conf"
+    run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot read template 9000"*"storage stage"* ]]
+    run changed; [ "$status" -ne 0 ]
+    [ ! -e "$MARKER" ]
 }

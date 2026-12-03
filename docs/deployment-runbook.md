@@ -73,13 +73,17 @@ in `kit/scripts/`. Neither names a block device: both act only inside the
 volume group `ubuntu-vg0`.
 
 ```bash
-cd /mnt/bundle/bundle-YYYYMMDD/kit
-sudo ./scripts/r770-phase3-run.sh check     # read-only: identity, discard support, fstab, the plan
-sudo ./scripts/r770-phase3-run.sh apply     # grow /var, then one volume at a time, lv_pcap last
+cd /root        # a writable directory OUTSIDE the media: the transcripts land in ./r770-evidence
+sudo <media>/<bundle>/kit/scripts/r770-phase3-run.sh check     # read-only: identity, discard support, fstab, the plan
+sudo <media>/<bundle>/kit/scripts/r770-phase3-run.sh apply     # grow /var, then one volume at a time, lv_pcap last
 ```
 
+Both refuse to start when the transcript would land inside the bundle (the
+bundle's verifier fails on any file its manifest does not list) or could not
+be written at all.
+
 Read `check`'s plan before `apply`: every line must be `GROW`, `CREATE` or
-`SKIP`, and none `REFUSE`. `apply` stops at the first failure and prints the
+`SKIP`, and none `REFUSE` (a missing `mkfs` tool shows here, as a refusal for each volume that needs it). `apply` stops at the first failure and prints the
 undo for that volume. Growing `/var` cannot be undone online. Add `--fstrim`
 only when `check` showed the virtual disk advertises discard. Both write a
 transcript under `r770-evidence/`.
@@ -897,6 +901,15 @@ listed below from vendor data (`cicustom vendor=`): one volume group on the
 data disk with serial `r770e2edata`, plus `/var/lib/containerd`, as in the
 2026-11-10 rehearsal.
 
+`template --layout r770` builds the other kind of template, for rehearsing
+the R770's storage step. Its clones boot with only the volume group
+`ubuntu-vg0` on the data disk and a 1 GiB stand-in `lv-var` mounted at
+`/mnt/lv-var-standin`; the eight volumes are then made on the clone by
+`scripts/r770-phase3-run.sh`, as on the R770. `/var` stays on the clone's
+root disk. A template has one layout for its whole life: to change it, remove
+the template (`qm destroy <T> --purge 1`, with no clone of it still wanted)
+and build it again.
+
 - [ ] A **template VM** (`template: 1`) of Ubuntu 24.04 with a cloud-init
       drive. It must already carry what the import preflight demands of the
       R770: `/var/lib/docker`, `/data/pcap`, `/data/index`, `/data/staging`,
@@ -1024,7 +1037,7 @@ firewall rule on the bridge) is a later hardening step.
     --media-size <GB> --bundle <bundle-dir> --install-conf <file> \
     --media-mnt <guest-mount-point>        # reads the hypervisor, changes nothing
 # then the same line with --yes instead of --dry-run, or one phase at a time:
-#   provision → deploy → verify → teardown
+#   provision → [storage] → deploy → verify → teardown
 ```
 
 - `provision` shows the clone gate (current · proposed · rollback). It writes
@@ -1034,6 +1047,21 @@ firewall rule on the bridge) is a later hardening step.
   not exactly the marker's run id. A clone whose `qm set` failed still
   qualifies, without its tag. `provision` also refuses when `--storage` already
   holds a volume of that VMID.
+- `storage` rehearses the R770's storage step (Step S). It runs only on a
+  clone of a template built with `template --layout r770`, and `all` includes
+  it exactly then. It pushes `r770-phase3-run.sh`, `r770-storage-apply.sh` and
+  `lib/common.sh` from the bundle's own `kit/scripts/` into
+  `/var/tmp/r770-e2e-storage` on the clone, runs `check`, runs `apply` only
+  when `check` refused nothing, and proves each of the eight mount points with
+  `findmnt`. Both transcripts land in `r770-evidence/` as
+  `r770-proxmox-e2e-<V>-storage-check-*.log` and `-storage-apply-*.log`.
+  `--storage-scale <PCT>` passes `STORAGE_TEST_SCALE_PCT` to both, so the
+  layout fits the clone's small volume group; the sizes are then not the
+  R770's, and the record must say so. A clone whose volume group already
+  holds any of the eight volumes is refused: run it again on a fresh clone.
+- `--pool-limit <PCT>` is the operator's guard on a thin pool: `provision`
+  and `deploy` read the storage's use on the Proxmox host and refuse to go on
+  above it. It has no default, so without it the pool's use is not judged.
 - `deploy` exits 2 on a first install, because `plan` reads READY WITH
   WARNINGS there (no Docker yet, no previous bundle). That is expected.
 - While the installer runs, `deploy` samples the guest's memory every

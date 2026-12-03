@@ -12,6 +12,8 @@
 #                       --sshkeys PVE-PATH --media-size GB --nameserver IP
 #                       --searchdomain NAME [--guest-gw IP]
 #                       [--boot-wait SECONDS]                      (GATED: clone)
+#   r770-proxmox-e2e.sh storage   --pve H --vmid V --guest-ip CIDR --guest-user U
+#                       --bundle DIR [--storage-scale PCT]
 #   r770-proxmox-e2e.sh deploy    --pve H --vmid V --guest-ip CIDR --guest-user U
 #                       --bundle DIR --install-conf FILE --media-mnt PATH
 #                       [--mem-every SECS] [--mem-timeout SECS]
@@ -82,9 +84,38 @@
 #                      does not prove the R770's own heap sizing.
 #                      Without it the installer's environment is unchanged
 #                      and the kit sizes the heaps itself
+#   --storage-scale PCT
+#                      storage: pass STORAGE_TEST_SCALE_PCT=PCT (a whole
+#                      number, 1 to 99) to the storage scripts, so the R770's
+#                      layout fits the clone's small volume group. A test-host
+#                      aid: the sizes are then not the R770's. Without it the
+#                      scripts run unscaled and refuse a volume group too
+#                      small for the layout
+#   --pool-limit PCT   provision, deploy, all: refuse to go on when the
+#                      storage's use on the Proxmox host (the % column of
+#                      `pvesm status`) is over PCT, a whole number from 1 to
+#                      99. Judged before the clone and again before the
+#                      bundle is pushed, the two steps that fill a thin pool.
+#                      No default: without it the pool's use is not judged.
+#                      A figure that cannot be read is a refusal, not a pass.
+#                      deploy takes the storage from --storage, or from the
+#                      run marker provision wrote
 #   --yes / --non-interactive / --dry-run   as everywhere in the kit
 #
 #   0  done · 2  done with warnings · 1  refused or failed
+#
+# Storage: the R770 gets its volumes from scripts/r770-phase3-run.sh, run
+# before the installer. `storage` rehearses that on a clone whose template was
+# built with `r770-proxmox-prep.sh template --layout r770` (the volume group
+# ubuntu-vg0 and nothing of the lab's in it): it pushes the two storage
+# scripts and their library FROM THE BUNDLE's kit/scripts/, the copies the
+# R770 will run, into /var/tmp/r770-e2e-storage on the clone, runs `check`,
+# then `apply` only when check refused nothing, and proves each of the eight
+# mount points with findmnt. Both transcripts are kept in r770-evidence/ on
+# THIS machine. A clone whose volume group already holds any of the eight
+# volumes is refused with nothing pushed. `all` runs storage between
+# provision and deploy exactly when the template's cicustom line names the
+# r770 layout's vendor file, and never otherwise.
 #
 # Ownership: provision writes a run id to a marker file in the evidence
 # directory BEFORE it clones, and `qm clone` itself stamps the description
@@ -152,6 +183,14 @@ PVE_ALIAS="r770-e2e-pve"       # the hypervisor's Host in the per-run ssh config
 GUEST_EVIDENCE="/var/tmp/r770-e2e-evidence"
 VERIFY_OUT="/var/tmp/r770-e2e-verify"        # r770-validate.sh --out, as agreed for #2
 GUEST_CONF="/etc/lab/install.conf"
+POOL_LIMIT=""                   # --pool-limit: empty means the storage's use is never judged
+STORAGE_SCALE=""                # --storage-scale: empty means the storage scripts run unscaled
+STORAGE_DIR="/var/tmp/r770-e2e-storage"      # where the bundle's storage scripts land in the guest
+STORAGE_VG="ubuntu-vg0"
+STORAGE_LVS="lv_docker lv_pcap lv_index lv_staging lv_vms lv_gns3 lv_work lv_backup"
+# the import preflight's list (scripts/r770-import-bundle.sh LVS); a test keeps the two equal
+STORAGE_MOUNTS=(/var/lib/docker /data/pcap /data/index /data/staging /srv/vms /srv/gns3 /srv/work /srv/backup)
+R770_SNIPPET="r770-e2e-vendor-r770.yaml"     # r770-proxmox-prep.sh's vendor file for --layout r770
 INSTALLER_ENV_ARGS=()           # --installer-env, as given; checked by installer_env_check
 INSTALLER_ENV=("KIT_EVIDENCE_DIR=$GUEST_EVIDENCE")   # what the guest's installer is started with
 PLANNED=0                       # all --dry-run: the VM is never created, so nothing of it is read
@@ -308,6 +347,20 @@ pv_proposed() {
     echo "qm set $VMID --tags $TAG --net0 virtio,bridge=$BRIDGE --ipconfig0 $(ipconfig) --nameserver $NAMESERVER --searchdomain $SEARCHDOMAIN --ciuser $GUEST_USER --sshkeys $SSHKEYS --$MEDIA_SLOT $STORAGE:$MEDIA_SIZE,serial=$MEDIA_SERIAL"
     echo "qm start $VMID   (after every NIC's bridge is proven host-only)"
 }
+# pool_guard <storage> <what-comes-next> — the operator's limit on the
+# storage's use, read on the hypervisor. Says nothing without --pool-limit.
+pool_guard() {
+    [ -n "$POOL_LIMIT" ] || return 0
+    local used
+    used=$(pve pvesm status --storage "$1" 2>/dev/null | awk -v s="$1" 'NR > 1 && $1 == s { print $NF }')
+    used=${used%\%}
+    [[ "$used" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
+        || die "--pool-limit $POOL_LIMIT was given, but the use of storage $1 could not be read on $PVE (pvesm status --storage $1) — refusing to $2 without the figure"
+    if awk -v u="$used" -v l="$POOL_LIMIT" 'BEGIN { exit !(u > l) }'; then
+        die "storage $1 is ${used}% used, over --pool-limit ${POOL_LIMIT}% — refusing to $2; free space on it, or raise the limit if that is your decision"
+    fi
+    pass "storage $1 is ${used}% used (--pool-limit ${POOL_LIMIT}%)"
+}
 cmd_provision() {
     local host out vols nets b ci_rc deadline
     banner "provision — full clone of template $TEMPLATE as VM $VMID"
@@ -326,6 +379,7 @@ cmd_provision() {
     pass "VMID $VMID is free on the cluster"
     pve pvesm status --storage "$STORAGE" >/dev/null 2>&1 || die "storage '$STORAGE' is not active on $NODE (pvesm status)"
     pass "storage $STORAGE is active"
+    pool_guard "$STORAGE" "clone onto it"
     vols=$(pve pvesm list "$STORAGE" --vmid "$VMID" 2>&1)         || die "cannot list storage $STORAGE's volumes on $PVE (pvesm list failed: $(printf '%s' "$vols" | head -1)) — refusing to clone without knowing what VMID $VMID already owns there"
     out=$(printf '%s
 ' "$vols" | awk 'NR > 1 && NF { print $1 }')
@@ -387,6 +441,82 @@ cmd_provision() {
         *) fail "cloud-init did not finish cleanly (exit $ci_rc)" ;;
     esac
     footer "provision"
+}
+
+# ── storage ─────────────────────────────────────────────────────────────────
+# storage_step <check|apply> — run the pushed r770-phase3-run.sh in the guest,
+# its transcript kept on this machine; returns the script's own exit code.
+STORAGE_ENV=()
+storage_step() {
+    local log rc
+    mkdir -p "$STATE_DIR"
+    log="$STATE_DIR/r770-proxmox-e2e-$VMID-storage-$1-$(date +%Y%m%d-%H%M%S).log"
+    printf '+'; printf ' %q' ssh -F "$SSHCFG" "$GUEST" sudo env "${STORAGE_ENV[@]}" bash "$STORAGE_DIR/r770-phase3-run.sh" "$1"; printf '\n'
+    guest sudo env "${STORAGE_ENV[@]}" bash "$STORAGE_DIR/r770-phase3-run.sh" "$1" 2>&1 | tee "$log"
+    rc=${PIPESTATUS[0]}
+    note "transcript: $log"
+    return "$rc"
+}
+cmd_storage() {
+    local b src f have found="" lv m out rc
+    banner "storage — the R770's storage step on VM $VMID, with the bundle's own scripts"
+    b=$(bundle_dir "$BUNDLE") || exit 1
+    src="$b/kit/scripts"
+    for f in r770-phase3-run.sh r770-storage-apply.sh lib/common.sh; do
+        [ -f "$src/$f" ] || die "bundle $(basename "$b") has no kit/scripts/$f — it was cut from a kit without the storage scripts; cut a new bundle from this kit"
+    done
+    pass "bundle $(basename "$b") carries the storage scripts (kit/scripts/)"
+    STORAGE_ENV=("KIT_EVIDENCE_DIR=$GUEST_EVIDENCE")
+    if [ -n "$STORAGE_SCALE" ]; then
+        STORAGE_ENV+=("STORAGE_TEST_SCALE_PCT=$STORAGE_SCALE")
+        note "the layout is scaled to ${STORAGE_SCALE}% (STORAGE_TEST_SCALE_PCT=$STORAGE_SCALE): a test-host aid, not the R770's sizes"
+    else
+        note "no --storage-scale: the storage scripts run with the R770's own sizes"
+    fi
+    owned
+    guest_init
+    if [ "$DRY" = "1" ]; then
+        note "DRY-RUN: read $STORAGE_VG's volumes in the guest; refuse if any of ($STORAGE_LVS) is there"
+        note "DRY-RUN: push r770-phase3-run.sh, r770-storage-apply.sh and lib/common.sh from $src to $STORAGE_DIR"
+        note "DRY-RUN: sudo env ${STORAGE_ENV[*]} bash $STORAGE_DIR/r770-phase3-run.sh check"
+        note "DRY-RUN: sudo env ${STORAGE_ENV[*]} bash $STORAGE_DIR/r770-phase3-run.sh apply   (only when check refused nothing)"
+        note "DRY-RUN: findmnt each of: ${STORAGE_MOUNTS[*]}"
+        footer "storage"
+    fi
+
+    if ! have=$(guest sudo lvs --noheadings -o lv_name "$STORAGE_VG" 2>/dev/null); then
+        fail "the guest has no volume group $STORAGE_VG — its template was not built with r770-proxmox-prep.sh template --layout r770, so there is no storage step to rehearse on it"
+        footer "storage"
+    fi
+    for lv in $STORAGE_LVS; do
+        printf '%s\n' "$have" | tr -d ' ' | grep -qxF "$lv" && found="$found $lv"
+    done
+    [ -z "$found" ] || die "$STORAGE_VG in the guest already holds${found} — the storage step has already run on this clone; nothing was pushed and nothing was run (a fresh clone is the way to run it again)"
+    pass "$STORAGE_VG is there and holds none of the lab's volumes"
+
+    guest sudo mkdir -p "$STORAGE_DIR" || die "cannot create $STORAGE_DIR in the guest"
+    echo "+ tar -C $src -cf - r770-phase3-run.sh r770-storage-apply.sh lib/common.sh | ssh $GUEST sudo tar -C $STORAGE_DIR -xf -"
+    tar -C "$src" -cf - r770-phase3-run.sh r770-storage-apply.sh lib/common.sh | guest "sudo tar -C $STORAGE_DIR -xf -" \
+        || die "pushing the storage scripts failed — nothing was run"
+    pass "the bundle's storage scripts are in $STORAGE_DIR"
+
+    rc=0; storage_step check || rc=$?
+    if [ "$rc" != "0" ]; then
+        fail "storage check refused or failed (exit $rc) — apply was not run; nothing was created"
+        footer "storage"
+    fi
+    pass "storage check: the plan has no refusal"
+    rc=0; storage_step apply || rc=$?
+    if [ "$rc" = "0" ]; then pass "storage apply: every volume made"
+    else fail "storage apply stopped (exit $rc) — its transcript names the volume and the undo; the mounts below are what it left"; fi
+    for m in "${STORAGE_MOUNTS[@]}"; do
+        if out=$(guest findmnt -n -o SOURCE,FSTYPE,SIZE --mountpoint "$m" 2>/dev/null) && [ -n "$out" ]; then
+            pass "mounted: $m ($(printf '%s' "$out" | tr -s ' '))"
+        else
+            fail "not mounted: $m"
+        fi
+    done
+    footer "storage"
 }
 
 # ── deploy ──────────────────────────────────────────────────────────────────
@@ -535,7 +665,7 @@ read_install_conf() {  # the operator's file, minus comments; BUNDLE/MEDIA/DEVIC
 }
 
 cmd_deploy() {
-    local b name kb dev size fsrc=0 fstype label inst rc pushed
+    local b name kb dev size fsrc=0 fstype label inst rc pushed st
     banner "deploy — the bundle onto VM $VMID's media disk, then the kit's installer"
     b=$(bundle_dir "$BUNDLE") || exit 1
     name=$(basename "$b")
@@ -543,6 +673,12 @@ cmd_deploy() {
     pass "bundle $name and install.conf read"
     installer_env_said
     owned
+    if [ -n "$POOL_LIMIT" ]; then
+        st=$STORAGE; [ -n "$st" ] || st=$(sed -n 2p "$(marker)" 2>/dev/null)
+        [[ "$st" =~ ^[A-Za-z][A-Za-z0-9_-]*$ ]] \
+            || die "--pool-limit was given, but deploy does not know which storage to judge: give --storage, or deploy a clone whose run marker names it (provision writes it)"
+        pool_guard "$st" "push the bundle onto the clone's media disk"
+    fi
     guest_init
     inst="$MEDIA_MNT/$name/kit/scripts/r770-install.sh"
     # The push marker sits on the media BESIDE the bundle, never inside it: the
@@ -754,17 +890,30 @@ all_teardown() {
     fi
 }
 cmd_all() {
-    local rc
+    local rc tcfg want_storage=0 stopped=""
     if [ "${KIT_NON_INTERACTIVE:-0}" = "1" ] && [ "${KIT_YES:-0}" != "1" ]; then
         die "all is unattended here but has no --yes: teardown could not pass its gate, so the clone would be left behind — rerun with --yes"
     fi
     [ "$DRY" = "1" ] && PLANNED=1
+    # The template's layout decides whether there is a storage stage: read
+    # before anything is cloned, and never guessed. A read that failed must not
+    # send a clone that needs the storage stage on to deploy without it.
+    tcfg=$(pve qm config "$TEMPLATE" 2>/dev/null) || tcfg=""
+    [ -n "$tcfg" ] || die "cannot read template $TEMPLATE on $PVE (qm config) — its layout decides whether there is a storage stage, so nothing is cloned without it"
+    printf '%s\n' "$tcfg" | grep -qE "^cicustom: .*snippets/${R770_SNIPPET}(,|\$)" && want_storage=1
+    [ -z "$STORAGE_SCALE" ] || [ "$want_storage" = "1" ] \
+        || die "--storage-scale was given, but template $TEMPLATE has the rehearsed layout (cloud-init makes its volumes), so no storage stage would run — drop --storage-scale, or build the template with r770-proxmox-prep.sh template --layout r770"
     RUN_ID="$(date +%Y%m%d%H%M%S)-$RANDOM$RANDOM"   # provision stamps this one; teardown acts only on it
     trap 'all_teardown' EXIT
     trap 'echo; echo "interrupted — tearing VM $VMID down before exiting"; all_teardown; exit 1' INT TERM
     local deployed=0
     rc=0; phase provision || rc=$?
-    if [ "$rc" != "1" ]; then deployed=1; rc=0; phase deploy || rc=$?; else skip "phase deploy: provision did not finish"; fi
+    [ "$rc" != "1" ] || stopped="provision"
+    if [ -z "$stopped" ] && [ "$want_storage" = "1" ]; then
+        rc=0; phase storage || rc=$?
+        [ "$rc" != "1" ] || stopped="storage"
+    fi
+    if [ -z "$stopped" ]; then deployed=1; rc=0; phase deploy || rc=$?; else rc=1; skip "phase deploy: $stopped did not finish"; fi
     if [ "$rc" != "1" ]; then phase verify || true
     elif [ "$deployed" = "1" ] && [ "$(head -1 "$(marker)" 2>/dev/null)" = "$RUN_ID" ] && [ -e "$(installing)" ]; then
         # THIS run's deploy started the installer (the marker holds this run's
@@ -807,6 +956,8 @@ while [ $# -gt 0 ]; do
         --mem-floor)      MEM_FLOOR="${2:-}"; [ -n "$MEM_FLOOR" ] || MEM_FLOOR=0; shift ;;
         --abort-silent)   ABORT_SILENT="${2:-}"; [ -n "$ABORT_SILENT" ] || ABORT_SILENT=0; shift ;;
         --installer-env)  INSTALLER_ENV_ARGS+=("${2:-}"); shift ;;
+        --pool-limit)     POOL_LIMIT="${2:-}"; [ -n "$POOL_LIMIT" ] || POOL_LIMIT=0; shift ;;
+        --storage-scale)  STORAGE_SCALE="${2:-}"; [ -n "$STORAGE_SCALE" ] || STORAGE_SCALE=0; shift ;;
         -*)               common_flag "$1" || die "unknown option: $1 (try --help)" ;;
         *)                die "unexpected argument: $1 (try --help)" ;;
     esac
@@ -838,9 +989,11 @@ valid --mem-every "$MEM_EVERY" '^[1-9][0-9]{0,3}$'
 valid --mem-timeout "$MEM_TIMEOUT" '^[1-9][0-9]{0,3}$'
 valid --mem-floor "$MEM_FLOOR" '^[1-9][0-9]{0,6}$'
 valid --abort-silent "$ABORT_SILENT" '^[1-9][0-9]{0,2}$'
+valid --storage-scale "$STORAGE_SCALE" '^[1-9][0-9]?$'
+valid --pool-limit "$POOL_LIMIT" '^[1-9][0-9]?$'
 installer_env_check
 [ -n "$TEMPLATE" ] && [ "$TEMPLATE" = "$VMID" ] && die "--vmid and --template-vmid are the same — the template is never a clone target"
-case "$SUB" in provision|deploy|verify|teardown|all) ;; *) die "unknown subcommand: $SUB (try --help)" ;; esac
+case "$SUB" in provision|storage|deploy|verify|teardown|all) ;; *) die "unknown subcommand: $SUB (try --help)" ;; esac
 # deploy ends every memory sample with timeout(1). Without it each sample
 # would fail to start and read as unanswered, and --abort-silent would abort
 # a healthy install — so deploy (and all, before it clones) refuses here.
@@ -862,7 +1015,10 @@ case "$SUB" in provision|all)
         [ -n "$GUEST_GW" ] || [ -z "$GUEST_IP" ] || in_cidr "$GUEST_IP" "$NAMESERVER" \
             || die "--nameserver $NAMESERVER is not on --guest-ip $GUEST_IP and there is no --guest-gw: the clone could never reach it (give the bridge's host address, or loopback)" ;;
     esac ;; esac
-case "$SUB" in provision|deploy|verify|all) need_arg --guest-ip "$GUEST_IP"; need_arg --guest-user "$GUEST_USER" ;; esac
+case "$SUB" in provision|storage|deploy|verify|all) need_arg --guest-ip "$GUEST_IP"; need_arg --guest-user "$GUEST_USER" ;; esac
+case "$SUB" in storage) need_arg --bundle "$BUNDLE" ;; esac
+[ -z "$POOL_LIMIT" ] || case "$SUB" in provision|deploy|all) ;; *) die "--pool-limit is for provision, deploy and all, not $SUB" ;; esac
+[ -z "$STORAGE_SCALE" ] || case "$SUB" in storage|all) ;; *) die "--storage-scale is for storage (and all), not $SUB" ;; esac
 case "$SUB" in deploy|all) need_arg --bundle "$BUNDLE"; need_arg --install-conf "$INSTALL_CONF"; need_arg --media-mnt "$MEDIA_MNT" ;; esac
 kit_init "r770-proxmox-e2e"
 write_ssh_config
