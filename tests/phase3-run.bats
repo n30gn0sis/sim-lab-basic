@@ -22,6 +22,7 @@ setup() {
     export PHASE3_STORAGE="$BATS_TEST_TMPDIR/storage.sh"
     printf '%s\n' '#!/usr/bin/env bash' \
         'echo "storage $*" >> "$S/calls"' \
+        'echo "${STORAGE_TEST_SCALE_PCT-unset}" >> "$S/scale"' \
         'if [ -f "$S/fail_on" ] && [[ " $* " == *" $(cat "$S/fail_on") "* ]]; then exit 1; fi' \
         > "$PHASE3_STORAGE"
     chmod +x "$PHASE3_STORAGE"
@@ -141,4 +142,25 @@ storage --plan"
     [[ "$output" == *"apply [--fstrim]"* ]]
     [[ "$output" != *"set -uo pipefail"* ]]
     [ ! -s "$S/calls" ]
+}
+
+@test "check and apply name the scale setting when it is set, and the storage script receives it" {
+    STORAGE_TEST_SCALE_PCT=7 run p3 check
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"== scaled layout"* ]]
+    [[ "$output" == *"STORAGE_TEST_SCALE_PCT=7"*"NOT the R770's"* ]]
+    [ "$(sort -u "$S/scale")" = 7 ]
+    STORAGE_TEST_SCALE_PCT=7 run p3 apply
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"== scaled layout"* ]]
+    [ "$(sort -u "$S/scale")" = 7 ]
+}
+
+@test "without the scale setting neither mode mentions it, and the storage script sees none" {
+    run p3 check
+    [[ "$output" != *"scaled layout"* ]]
+    run p3 apply
+    [[ "$output" != *"scaled layout"* ]]
+    [ "$(sort -u "$S/scale")" = unset ]
 }

@@ -16,6 +16,10 @@
 #
 #   0  done · 1  refused or failed
 #
+# STORAGE_TEST_SCALE_PCT, when set, reaches r770-storage-apply.sh unchanged
+# (see its header: a rehearsal clone only, refused on the R770's volume
+# group) and is named at the top of check and apply.
+#
 # Test overrides: PHASE3_STORAGE, PHASE3_SYS, PHASE3_FSTAB.
 set -uo pipefail
 # shellcheck source-path=SCRIPTDIR
@@ -36,8 +40,15 @@ refuse() { printf 'REFUSE  %s\n' "$*"; exit 1; }
 step()   { printf '\n== %s\n' "$*"; }
 show()   { printf '$ %s\n' "$*"; "$@"; }
 
+scaled() {
+    [ -n "${STORAGE_TEST_SCALE_PCT+set}" ] || return 0
+    step "scaled layout"
+    echo "STORAGE_TEST_SCALE_PCT=${STORAGE_TEST_SCALE_PCT} — a rehearsal layout, NOT the R770's; the storage script judges the value"
+}
+
 check() {
     local pv vd f
+    scaled
     step "identity"
     show hostname
     printf 'product_serial=%s\n' "$(cat "$SYS/class/dmi/id/product_serial")"
@@ -62,6 +73,7 @@ check() {
 
 apply() {
     local fstrim=$1 lv
+    scaled
     step "grow /var"
     show bash "$STORAGE" --grow-var || return 1
     for lv in "${LV_ORDER[@]}"; do

@@ -1,0 +1,84 @@
+== storage plan: VG ubuntu-vg0 size 7153.00G, free 7004.00G ==
+GROW    lv-var 6.00G -> 50G  (online; NOT reversible online)
+        lvextend --resizefs -L 50G ubuntu-vg0/lv-var
+CREATE  lv_docker 250G ext4 /var/lib/docker
+        lvcreate --yes --wipesignatures y -n lv_docker -L 250G ubuntu-vg0
+        mkfs.ext4 /dev/ubuntu-vg0/lv_docker
+        mkdir -p /var/lib/docker
+        chattr +i /var/lib/docker
+        cp -p TMP/fstab TMP/fstab.pre-lv_docker-<timestamp>
+        echo 'UUID=<uuid of /dev/ubuntu-vg0/lv_docker> /var/lib/docker ext4 noatime,nofail 0 2' >> TMP/fstab
+        systemctl daemon-reload
+        findmnt --verify --tab-file TMP/fstab
+        mount --fstab TMP/fstab /var/lib/docker
+CREATE  lv_pcap 3328G xfs /data/pcap
+        lvcreate --yes --wipesignatures y -n lv_pcap -L 3328G ubuntu-vg0
+        mkfs.xfs /dev/ubuntu-vg0/lv_pcap
+        mkdir -p /data/pcap
+        chattr +i /data/pcap
+        cp -p TMP/fstab TMP/fstab.pre-lv_pcap-<timestamp>
+        echo 'UUID=<uuid of /dev/ubuntu-vg0/lv_pcap> /data/pcap xfs noatime,nofail 0 2' >> TMP/fstab
+        systemctl daemon-reload
+        findmnt --verify --tab-file TMP/fstab
+        mount --fstab TMP/fstab /data/pcap
+CREATE  lv_index 1024G xfs /data/index
+        lvcreate --yes --wipesignatures y -n lv_index -L 1024G ubuntu-vg0
+        mkfs.xfs /dev/ubuntu-vg0/lv_index
+        mkdir -p /data/index
+        chattr +i /data/index
+        cp -p TMP/fstab TMP/fstab.pre-lv_index-<timestamp>
+        echo 'UUID=<uuid of /dev/ubuntu-vg0/lv_index> /data/index xfs noatime,nofail 0 2' >> TMP/fstab
+        systemctl daemon-reload
+        findmnt --verify --tab-file TMP/fstab
+        mount --fstab TMP/fstab /data/index
+CREATE  lv_staging 250G xfs /data/staging
+        lvcreate --yes --wipesignatures y -n lv_staging -L 250G ubuntu-vg0
+        mkfs.xfs /dev/ubuntu-vg0/lv_staging
+        mkdir -p /data/staging
+        chattr +i /data/staging
+        cp -p TMP/fstab TMP/fstab.pre-lv_staging-<timestamp>
+        echo 'UUID=<uuid of /dev/ubuntu-vg0/lv_staging> /data/staging xfs noatime,nofail 0 2' >> TMP/fstab
+        systemctl daemon-reload
+        findmnt --verify --tab-file TMP/fstab
+        mount --fstab TMP/fstab /data/staging
+CREATE  lv_vms 500G xfs /srv/vms
+        lvcreate --yes --wipesignatures y -n lv_vms -L 500G ubuntu-vg0
+        mkfs.xfs /dev/ubuntu-vg0/lv_vms
+        mkdir -p /srv/vms
+        chattr +i /srv/vms
+        cp -p TMP/fstab TMP/fstab.pre-lv_vms-<timestamp>
+        echo 'UUID=<uuid of /dev/ubuntu-vg0/lv_vms> /srv/vms xfs noatime,nofail 0 2' >> TMP/fstab
+        systemctl daemon-reload
+        findmnt --verify --tab-file TMP/fstab
+        mount --fstab TMP/fstab /srv/vms
+CREATE  lv_gns3 400G xfs /srv/gns3
+        lvcreate --yes --wipesignatures y -n lv_gns3 -L 400G ubuntu-vg0
+        mkfs.xfs /dev/ubuntu-vg0/lv_gns3
+        mkdir -p /srv/gns3
+        chattr +i /srv/gns3
+        cp -p TMP/fstab TMP/fstab.pre-lv_gns3-<timestamp>
+        echo 'UUID=<uuid of /dev/ubuntu-vg0/lv_gns3> /srv/gns3 xfs noatime,nofail 0 2' >> TMP/fstab
+        systemctl daemon-reload
+        findmnt --verify --tab-file TMP/fstab
+        mount --fstab TMP/fstab /srv/gns3
+CREATE  lv_work 200G xfs /srv/work
+        lvcreate --yes --wipesignatures y -n lv_work -L 200G ubuntu-vg0
+        mkfs.xfs /dev/ubuntu-vg0/lv_work
+        mkdir -p /srv/work
+        chattr +i /srv/work
+        cp -p TMP/fstab TMP/fstab.pre-lv_work-<timestamp>
+        echo 'UUID=<uuid of /dev/ubuntu-vg0/lv_work> /srv/work xfs noatime,nofail 0 2' >> TMP/fstab
+        systemctl daemon-reload
+        findmnt --verify --tab-file TMP/fstab
+        mount --fstab TMP/fstab /srv/work
+CREATE  lv_backup 250G xfs /srv/backup
+        lvcreate --yes --wipesignatures y -n lv_backup -L 250G ubuntu-vg0
+        mkfs.xfs /dev/ubuntu-vg0/lv_backup
+        mkdir -p /srv/backup
+        chattr +i /srv/backup
+        cp -p TMP/fstab TMP/fstab.pre-lv_backup-<timestamp>
+        echo 'UUID=<uuid of /dev/ubuntu-vg0/lv_backup> /srv/backup xfs noatime,nofail 0 2' >> TMP/fstab
+        systemctl daemon-reload
+        findmnt --verify --tab-file TMP/fstab
+        mount --fstab TMP/fstab /srv/backup
+== VG free after this plan: 758.00G of 7153.00G ==

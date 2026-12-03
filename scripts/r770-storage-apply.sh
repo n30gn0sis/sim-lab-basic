@@ -24,6 +24,13 @@
 # Its lines are its own (SKIP, GROW, CREATE, APPLY, DONE, REFUSE, FAIL), not
 # the kit's PASS/WARN table: each is one volume's state or one change.
 #
+# STORAGE_TEST_SCALE_PCT=N (a whole number, 1 to 99) is for a REHEARSAL CLONE
+# only: every row's size, and the lv-var target, become N percent of the
+# design, rounded down to a whole GiB and never under 1. The first line of
+# output then says so. It is REFUSED on a volume group that could hold the
+# full layout with the reserve floor, which is the R770's case, and for any
+# other value. Unset, nothing here changes.
+#
 # Test overrides: STORAGE_FSTAB, STORAGE_ROOT (prefix for mount-point dirs).
 set -uo pipefail
 # shellcheck source-path=SCRIPTDIR
@@ -54,6 +61,25 @@ lv_backup     250  xfs  /srv/backup
 usage() { usage_from_header 3; exit 0; }
 refuse() { printf 'REFUSE  %s\n' "$*"; exit 1; }  # pre-mutation checks only
 failed() { printf 'FAIL    %s\n' "$*"; exit 1; }  # a mutating command itself failed
+
+# scale_layout — STORAGE_TEST_SCALE_PCT, judged before anything is read as
+# the layout. Refuses, or rewrites LAYOUT and VAR_TARGET_G and says so.
+scale_layout() {
+    [ -n "${STORAGE_TEST_SCALE_PCT+set}" ] || return 0
+    local pct=$STORAGE_TEST_SCALE_PCT vgsize full
+    [[ "$pct" =~ ^[1-9][0-9]?$ ]] \
+        || refuse "STORAGE_TEST_SCALE_PCT='$pct' is not a whole percentage from 1 to 99 — unset it for the real layout; nothing changed"
+    vgsize=$(vg_field size)
+    [[ "$vgsize" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
+        || refuse "STORAGE_TEST_SCALE_PCT is set and the size of $VG could not be read ('$vgsize'); nothing changed"
+    full=$(awk -v v="$VAR_TARGET_G" 'NF == 4 {s += $2} END {print s + v}' <<< "$LAYOUT")
+    if awk -v s="$vgsize" -v f="$full" -v p="$MIN_FREE_PCT" 'BEGIN {exit !(s - f >= s*p/100)}'; then
+        refuse "STORAGE_TEST_SCALE_PCT is set, but $VG (${vgsize}G) can hold the full layout (${full}G) with the ${MIN_FREE_PCT}% reserve floor — a scaled layout is for a rehearsal clone, never for this host; unset it; nothing changed"
+    fi
+    LAYOUT=$(awk -v p="$pct" 'NF == 4 {g = int($2 * p / 100); if (g < 1) g = 1; print $1, g, $3, $4}' <<< "$LAYOUT")
+    VAR_TARGET_G=$(( VAR_TARGET_G * pct / 100 )); [ "$VAR_TARGET_G" -ge 1 ] || VAR_TARGET_G=1
+    echo "SCALED  layout at ${pct}% of the design (STORAGE_TEST_SCALE_PCT=${pct}): a rehearsal layout, NOT the R770's"
+}
 
 layout_row() { awk -v n="$1" '$1 == n' <<< "$LAYOUT"; }
 
@@ -270,6 +296,7 @@ kit_init "r770-storage-apply"
 [ "$(id -u)" = 0 ] || refuse "must run as root (LVM and $FSTAB)"
 vgs "$VG" >/dev/null 2>&1 || refuse "VG $VG not found — discovery says it exists; stop and look at vgs"
 
+scale_layout
 case "$MODE" in
     plan)  plan; exit $? ;;
     apply) [ -n "$LV" ] || refuse "--apply needs --lv NAME"; apply_lv "$LV" ;;
