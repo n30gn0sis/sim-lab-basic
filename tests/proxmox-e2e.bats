@@ -1272,3 +1272,12 @@ INST='/mnt/r770-media/bundle-fixture/kit/scripts/r770-install.sh'
     [ "$status" -eq 1 ]; [[ "$output" == *"--pool-limit is for"* ]]
     ! grep -q '^ssh' "$STUB_LOG"
 }
+
+@test "all refuses, before it clones, when the template's layout cannot be read" {
+    kit_in_bundle; rm "$S/template.conf"
+    run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot read template 9000"*"storage stage"* ]]
+    run changed; [ "$status" -ne 0 ]
+    [ ! -e "$MARKER" ]
+}

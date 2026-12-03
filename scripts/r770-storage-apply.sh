@@ -21,13 +21,19 @@
 #   1  refused (REFUSE: nothing changed) or failed (FAIL: see the output for
 #      what changed and how to undo it)
 #
+# It writes a transcript under ./r770-evidence (KIT_EVIDENCE_DIR moves it) and
+# REFUSES to run when that directory cannot be written, or lies inside the
+# bundle it was started from: run it from a writable directory outside the
+# media. KIT_DRY_RUN is refused by --apply and --grow-var; --plan is the
+# read-only mode.
+#
 # Its lines are its own (SKIP, GROW, CREATE, APPLY, DONE, REFUSE, FAIL), not
 # the kit's PASS/WARN table: each is one volume's state or one change.
 #
 # STORAGE_TEST_SCALE_PCT=N (a whole number, 1 to 99) is for a REHEARSAL CLONE
 # only: every row's size, and the lv-var target, become N percent of the
-# design, rounded down to a whole GiB and never under 1. The first line of
-# output then says so. It is REFUSED on a volume group that could hold the
+# design, rounded down to a whole GiB and never under 1. The first line
+# after the transcript's own heading then says so. It is REFUSED on a volume group that could hold the
 # full layout with the reserve floor, which is the R770's case, and for any
 # other value. Unset, nothing here changes.
 #
@@ -130,6 +136,9 @@ classify() {
     if fstab_has "$mp";    then echo "REFUSE: $FSTAB already has an entry for $mp"; return; fi
     reason=$(room_reason "$free" "$size" "$vgsize")
     if [ -n "$reason" ]; then echo "REFUSE: $reason"; return; fi
+    if ! command -v "mkfs.$fs" >/dev/null 2>&1; then
+        echo "REFUSE: mkfs.$fs is not installed here, so the volume could be created but not formatted"; return
+    fi
     echo "CREATE"
 }
 
@@ -231,9 +240,6 @@ apply_lv() {
         refuse "$FSTAB does not pass findmnt --verify as it stands — fix it first; nothing changed"
     fi
 
-    command -v "mkfs.$fs" >/dev/null 2>&1 \
-        || refuse "$name — mkfs.$fs is not installed here, so the volume could be created but not formatted; nothing changed"
-
     echo "APPLY   $name ${size}G $fs $mp"
     lvcreate --yes --wipesignatures y -n "$name" -L "${size}G" "$VG" \
         || failed "lvcreate failed — check: lvs $VG/$name (lvcreate normally cleans up after itself)"
@@ -292,8 +298,12 @@ done
 [ "$MODE_SET" -le 1 ] || refuse "--plan, --apply and --grow-var are mutually exclusive — give exactly one"
 [ "$LV_SET" -eq 0 ] || [ "$MODE" = apply ] || refuse "--lv is only valid with --apply"
 
-kit_init "r770-storage-apply"
 [ "$(id -u)" = 0 ] || refuse "must run as root (LVM and $FSTAB)"
+[ "$DRY" != "1" ] || [ "$MODE" = plan ] \
+    || refuse "KIT_DRY_RUN is set, and this script has no dry run of a change: --plan is its read-only mode; nothing changed"
+why=$(transcript_dir_reason)
+[ -z "$why" ] || refuse "the transcript cannot be kept: $why — run from a writable directory outside the bundle, or set KIT_EVIDENCE_DIR to one; nothing changed"
+kit_init "r770-storage-apply"
 vgs "$VG" >/dev/null 2>&1 || refuse "VG $VG not found — discovery says it exists; stop and look at vgs"
 
 scale_layout

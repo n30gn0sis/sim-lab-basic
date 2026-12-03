@@ -26,7 +26,7 @@ setup() {
     export FAKE_UID=0
     export KIT_NO_TEE=1
     mkdir -p "$BIN" "$REAL" "$S/lv" "$STORAGE_ROOT"
-    for t in bash env awk sed grep tr cat cp mv mkdir ls date head tail rm cmp dirname hostname tee wc; do
+    for t in bash env awk sed grep tr cat cp mv mkdir ls date head tail rm cmp dirname hostname tee wc find touch; do
         p=$(command -v "$t" 2>/dev/null) && ln -sf "$p" "$REAL/$t"
     done
     TEST_PATH="$BIN:$REAL"
@@ -181,6 +181,7 @@ fstab_unchanged() { cmp "$STORAGE_FSTAB" "$BATS_TEST_TMPDIR/fstab.orig"; }
 }
 
 @test "--apply refuses before lvcreate when the mkfs tool is missing" {
+    # the same refusal --plan gives, reached through --apply
     rm "$BIN/mkfs.xfs"
     run apply_script --apply --lv lv_pcap
     [ "$status" -eq 1 ]
@@ -472,4 +473,78 @@ clone_vg() {  # the rehearsal clone's shape: a 460 GiB volume group, a 1 GiB lv-
         [[ "$output" == *"REFUSE"*"STORAGE_TEST_SCALE_PCT"*"1 to 99"* ]]
     done
     no_mutations; fstab_unchanged
+}
+
+# ── the transcript, and the kit's dry-run seam ───────────────────────────────
+# The script runs from the bundle on the transfer media. Its transcript must
+# never land inside the bundle (the verifier FAILs a file the manifest does not
+# list), and it must never change LVM with no transcript at all.
+
+with_tee() { unset KIT_NO_TEE; export KIT_EVIDENCE_DIR="$BATS_TEST_TMPDIR/ev"; }
+
+@test "the transcript is written, holds the verdict, and the exit code survives it" {
+    with_tee
+    run apply_script --apply --lv lv_work
+    echo "$output"; [ "$status" -eq 0 ]
+    grep -q 'DONE    lv_work mounted at /srv/work' "$KIT_EVIDENCE_DIR"/r770-storage-apply-*.log
+    : > "$S/calls"; rm -f "$KIT_EVIDENCE_DIR"/*.log
+    run apply_script --apply --lv nope
+    [ "$status" -eq 1 ]
+    grep -q 'REFUSE  no LV named' "$KIT_EVIDENCE_DIR"/r770-storage-apply-*.log
+}
+
+@test "an evidence directory that cannot be made is a refusal before anything changes" {
+    with_tee; export KIT_EVIDENCE_DIR="$BATS_TEST_TMPDIR/file/ev"; : > "$BATS_TEST_TMPDIR/file"
+    for args in "--plan" "--apply --lv lv_work" "--grow-var"; do
+        # shellcheck disable=SC2086
+        run apply_script $args
+        echo "$output"; [ "$status" -eq 1 ]
+        [[ "$output" == *"REFUSE"*"transcript"*"KIT_EVIDENCE_DIR"* ]]
+    done
+    no_mutations; fstab_unchanged
+}
+
+@test "run from a bundle's kit, a transcript inside the bundle is refused" {
+    with_tee
+    B="$BATS_TEST_TMPDIR/bundle-x"; mkdir -p "$B/kit/scripts/lib"
+    cp "$SCRIPT" "$B/kit/scripts/"; cp "$BATS_TEST_DIRNAME/../scripts/lib/common.sh" "$B/kit/scripts/lib/"
+    echo abc123 > "$B/kit/KIT_COMMIT"
+    export KIT_EVIDENCE_DIR="$B/kit/r770-evidence"
+    run env PATH="$TEST_PATH" "$B/kit/scripts/r770-storage-apply.sh" --apply --lv lv_work
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"REFUSE"*"inside the bundle"* ]]
+    [ ! -e "$B/kit/r770-evidence" ]
+    no_mutations
+    export KIT_EVIDENCE_DIR="$BATS_TEST_TMPDIR/ev"
+    run env PATH="$TEST_PATH" "$B/kit/scripts/r770-storage-apply.sh" --plan
+    [ "$status" -eq 0 ]
+    [ -z "$(find "$B" -newer "$B/kit/KIT_COMMIT" -type f)" ]
+}
+
+@test "a non-root run refuses before it writes any transcript" {
+    with_tee
+    FAKE_UID=1000 run apply_script --plan
+    [ "$status" -eq 1 ]; [[ "$output" == *"must run as root"* ]]
+    [ ! -e "$KIT_EVIDENCE_DIR" ]
+}
+
+@test "KIT_DRY_RUN is refused by the modes that change things, and --plan still runs" {
+    for args in "--apply --lv lv_work" "--grow-var"; do
+        # shellcheck disable=SC2086
+        KIT_DRY_RUN=1 run apply_script $args
+        echo "$output"; [ "$status" -eq 1 ]
+        [[ "$output" == *"REFUSE"*"KIT_DRY_RUN"*"--plan"* ]]
+    done
+    no_mutations; fstab_unchanged
+    KIT_DRY_RUN=1 run apply_script --plan
+    [ "$status" -eq 0 ]
+}
+
+@test "--plan refuses a row whose mkfs tool is missing, so check catches it before anything is grown" {
+    rm "$BIN/mkfs.xfs"
+    run apply_script --plan
+    echo "$output"; [ "$status" -eq 1 ]
+    [ "$(grep -c '^REFUSE  .*mkfs.xfs is not installed' <<< "$output")" -eq 7 ]
+    [[ "$output" == *"CREATE  lv_docker"* ]]
+    no_mutations
 }
