@@ -46,6 +46,14 @@
 #   --root-size GB       the root disk (the image is grown to this)
 #   --data-size GB       the data disk the nine volumes are carved from
 #                        (the 2026-11-10 rehearsal's sizes total 460)
+#   --layout KIND        template: who makes a clone's volumes. rehearsed
+#                        (the default): cloud-init, nine volumes, as below.
+#                        r770: cloud-init makes only the volume group the
+#                        R770 has (ubuntu-vg0) and a 1 GiB stand-in lv-var
+#                        mounted at /mnt/lv-var-standin; the lab's volumes are
+#                        then made on the clone by the kit's storage scripts
+#                        (r770-proxmox-e2e.sh storage), as on the R770. A
+#                        template is built with one layout and never changed
 #   --capture-bridge CB  net1, the capture stand-in's bridge (default: B, as
 #                        in the 2026-11-12 rehearsal); must be host-only too
 #   --memory MIB         template default 16384; staging-vm: required
@@ -69,6 +77,11 @@
 # (plus /var/lib/containerd, as rehearsed), ext4, in fstab. A disk that already
 # holds a signature is never formatted. net1 gets no ipconfig, so cloud-init
 # gives the capture stand-in no address. scsi9 is left free for the media disk.
+# With --layout r770 the same first boot makes the volume group ubuntu-vg0 on
+# that disk and one small volume, lv-var, so the storage scripts' grow step
+# has something to grow; /var itself stays on the clone's root disk. Each
+# layout has its own vendor file, and the template's cicustom line names it:
+# that is how a rerun, and the E2E driver, tell which layout a template has.
 #
 # Reaching a guest: the guests sit on a bridge with no physical port, so the
 # operator's machine cannot route to them, and is not meant to.
@@ -97,7 +110,10 @@ STG_DISK_GB=200                  # under this, a WARN: one disk holds the OS, th
                                  # bundle, and the staging preflight wants 150 GB free for the last two
 DATA_SERIAL="r770e2edata"        # the data disk's serial: how a clone's first boot finds it
 MEDIA_SLOT="scsi9"               # the E2E driver's media disk slot; the template never uses it
-SNIPPET="r770-e2e-vendor.yaml"
+SNIPPET="r770-e2e-vendor.yaml"            # the rehearsed layout's vendor file
+SNIPPET_R770="r770-e2e-vendor-r770.yaml"  # the r770 layout's; r770-proxmox-e2e.sh knows this name too
+LAYOUT_KIND="rehearsed"; LAYOUT_SET=0
+STANDIN_MNT="/mnt/lv-var-standin"         # lv-var's stand-in mount: never under /var
 REHEARSED_DATA_GB=460
 usage() { usage_from_header 3; exit 0; }
 
@@ -386,6 +402,7 @@ cmd_key() {
 # there, and is idempotent (a rerun mounts what exists). A failure here makes
 # cloud-init's status an error, which the E2E driver's provision reports.
 vendor_data() {
+    if [ "$LAYOUT_KIND" = "r770" ]; then vendor_data_r770; return; fi
     cat <<EOF
 #cloud-config
 # r770-proxmox-prep.sh vendor data: the R770's storage layout on the data disk.
@@ -427,6 +444,40 @@ runcmd:
   - [ /usr/local/sbin/r770-e2e-layout ]
 EOF
 }
+# The r770 layout: the volume group the R770 has, and nothing of the lab's.
+# Same guards as above: the disk by serial, never a disk that holds a
+# signature this did not put there, and a rerun mounts what exists.
+vendor_data_r770() {
+    cat <<EOF
+#cloud-config
+# r770-proxmox-prep.sh vendor data, layout r770: the volume group ubuntu-vg0
+# on the data disk and a stand-in lv-var. The lab's volumes are NOT made here:
+# the kit's storage scripts make them on the clone, as on the R770.
+# Written by harness/r770-proxmox-prep.sh; every E2E clone runs it once.
+write_files:
+  - path: /usr/local/sbin/r770-e2e-layout
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      serial=$DATA_SERIAL vg=ubuntu-vg0 lv=lv-var mnt=$STANDIN_MNT
+      dev=\$(lsblk -dnpo NAME,SERIAL | awk -v s="\$serial" '\$2 == s { print \$1 }')
+      [ "\$(printf '%s\n' "\$dev" | grep -c .)" -eq 1 ] || { echo "r770-e2e-layout: need exactly one disk with serial \$serial, found '\$dev'" >&2; exit 1; }
+      if ! vgs "\$vg" >/dev/null 2>&1; then
+          if blkid -p "\$dev" >/dev/null 2>&1; then echo "r770-e2e-layout: \$dev already holds a signature; not touched" >&2; exit 1; fi
+          pvcreate -q "\$dev"; vgcreate -q "\$vg" "\$dev"
+      fi
+      if ! lvs "\$vg/\$lv" >/dev/null 2>&1; then
+          lvcreate -q -y -n lv-var -L 1G "\$vg"
+          mkfs.ext4 -q "/dev/\$vg/\$lv"
+      fi
+      mkdir -p "\$mnt"
+      grep -q "^/dev/\$vg/\$lv " /etc/fstab || echo "/dev/\$vg/\$lv \$mnt ext4 defaults,nofail 0 2" >> /etc/fstab
+      mountpoint -q "\$mnt" || mount "\$mnt"
+runcmd:
+  - [ /usr/local/sbin/r770-e2e-layout ]
+EOF
+}
 SNIP_PATH=""
 tp_current() {
     printf 'VMID %s: free on the cluster\n' "$TEMPLATE"
@@ -434,7 +485,11 @@ tp_current() {
     printf 'snippet %s: %s\n' "$SNIP_PATH" "$([ -e "$(p "$SNIP_PATH")" ] && echo 'present, identical' || echo absent)"
 }
 tp_proposed() {
-    printf 'write %s (vendor cloud-config: nine LVs on the disk with serial %s, at each clone'"'"'s first boot)\n' "$SNIP_PATH" "$DATA_SERIAL"
+    if [ "$LAYOUT_KIND" = "r770" ]; then
+        printf 'write %s (vendor cloud-config, layout r770: ubuntu-vg0 and a stand-in lv-var on the disk with serial %s, at each first boot of a clone)\n' "$SNIP_PATH" "$DATA_SERIAL"
+    else
+        printf 'write %s (vendor cloud-config: nine LVs on the disk with serial %s, at each clone'"'"'s first boot)\n' "$SNIP_PATH" "$DATA_SERIAL"
+    fi
     echo "qm create $TEMPLATE --name $NAME --description $TPL_DESC --ostype l26 --memory $MEMORY --balloon 0 --cores $CORES --cpu host --scsihw virtio-scsi-single --net0 virtio,bridge=$BRIDGE --net1 virtio,bridge=$CAP_BRIDGE --serial0 socket --vga serial0 --agent enabled=0 --ciupgrade 0"
     echo "qm set $TEMPLATE --scsi0 $STORAGE:0,import-from=$IMAGE"
     echo "qm disk resize $TEMPLATE scsi0 ${ROOT_SIZE}G"
@@ -460,8 +515,9 @@ need_cloud_image() {  # the operator's downloaded Ubuntu cloud image, as qcow2
     pass "image $IMAGE is qcow2"
 }
 cmd_template() {
-    local cfg snip rb
-    banner "template — Ubuntu 24.04 cloud-init template $TEMPLATE"
+    local cfg snip rb has
+    [ "$LAYOUT_KIND" = "r770" ] && SNIPPET="$SNIPPET_R770"
+    banner "template — Ubuntu 24.04 cloud-init template $TEMPLATE, layout $LAYOUT_KIND"
     on_node
     command -v qemu-img >/dev/null 2>&1 || die "qemu-img is not here — it ships with Proxmox VE"
     # Proxmox's default (ciupgrade=1) writes package_upgrade into every clone's
@@ -474,6 +530,9 @@ cmd_template() {
     if [ -n "$cfg" ]; then
         if printf '%s\n' "$cfg" | grep -q '^template: 1' && printf '%s\n' "$cfg" | grep -qE "^description: ${TPL_DESC}\$"; then
             pass "template $TEMPLATE already exists and is this script's ($TPL_DESC) — not changed"
+            has=rehearsed; printf '%s\n' "$cfg" | grep -qE "^cicustom: .*snippets/${SNIPPET_R770}(,|\$)" && has=r770
+            if [ "$has" = "$LAYOUT_KIND" ]; then pass "template $TEMPLATE has layout $has"
+            else fail "template $TEMPLATE was built with layout $has, and this run asked for --layout $LAYOUT_KIND — a template is never changed in place: remove it while no clone of it is wanted (qm destroy $TEMPLATE --purge 1) and build it again, or ask for --layout $has"; fi
             if printf '%s\n' "$cfg" | grep -q "^${MEDIA_SLOT}:"; then fail "template $TEMPLATE uses $MEDIA_SLOT, the E2E driver's media slot"; fi
             printf '%s\n' "$cfg" | grep -q 'cloudinit' || fail "template $TEMPLATE has no cloud-init drive"
             printf '%s\n' "$cfg" | grep -q '^ciupgrade: 0' \
@@ -503,7 +562,7 @@ cmd_template() {
     check_hostonly "$CAP_BRIDGE" "net1 (capture stand-in)"
     [ "$FAILED" -eq 0 ] || { note "nothing was created"; footer "template"; }
     [ "$ROOT_SIZE" -ge 16 ] || die "--root-size $ROOT_SIZE GB is too small for Ubuntu plus the kit (16 at least)"
-    [ "$DATA_SIZE" -ge "$REHEARSED_DATA_GB" ] \
+    [ "$LAYOUT_KIND" = "r770" ] || [ "$DATA_SIZE" -ge "$REHEARSED_DATA_GB" ] \
         || warn "--data-size $DATA_SIZE GB is under the rehearsed $REHEARSED_DATA_GB GB — the nine volumes shrink in proportion; Malcolm's images may not fit /var/lib/docker"
 
     rb="qm destroy $TEMPLATE --purge 1, then rm $SNIP_PATH — only while no clone of it is still wanted"
@@ -660,6 +719,7 @@ while [ $# -gt 0 ]; do
         --image)            IMAGE="${2:-}"; shift ;;
         --root-size)        ROOT_SIZE="${2:-}"; shift ;;
         --data-size)        DATA_SIZE="${2:-}"; shift ;;
+        --layout)           LAYOUT_KIND="${2:-}"; LAYOUT_SET=1; shift ;;
         --memory)           MEMORY="${2:-}"; shift ;;
         --cores)            CORES="${2:-}"; shift ;;
         --name)             NAME="${2:-}"; shift ;;
@@ -699,7 +759,9 @@ valid --disk-size "$DISK_SIZE" '^[1-9][0-9]{0,5}$'
 valid --guest-user "$GUEST_USER" '^[a-z_][a-z0-9_-]{0,31}$'
 [ "$IP" = "dhcp" ] || { valid --ip "$IP" '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$'; valid_ipv4 --ip "$IP"; }
 valid --gw "$GW" '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; valid_ipv4 --gw "$GW"
+case "$LAYOUT_KIND" in rehearsed|r770) ;; *) die "--layout '$LAYOUT_KIND' is not acceptable (rehearsed or r770)" ;; esac
 case "$SUB" in bridge|key|template|all|staging-vm) ;; *) die "unknown subcommand: $SUB (try --help)" ;; esac
+[ "$LAYOUT_SET" = 0 ] || case "$SUB" in template|all) ;; *) die "--layout is for template (and all), not $SUB" ;; esac
 need_arg --node "$NODE"
 case "$SUB" in bridge|template|all|staging-vm) need_arg --bridge "$BRIDGE" ;; esac
 case "$SUB" in bridge|all) need_arg --bridge-cidr "$BRIDGE_CIDR" ;; esac
