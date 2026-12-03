@@ -1055,6 +1055,9 @@ firewall rule on the bridge) is a later hardening step.
   layout fits the clone's small volume group; the sizes are then not the
   R770's, and the record must say so. A clone whose volume group already
   holds any of the eight volumes is refused: run it again on a fresh clone.
+- `--pool-limit <PCT>` is the operator's guard on a thin pool: `provision`
+  and `deploy` read the storage's use on the Proxmox host and refuse to go on
+  above it. It has no default, so without it the pool's use is not judged.
 - `deploy` exits 2 on a first install, because `plan` reads READY WITH
   WARNINGS there (no Docker yet, no previous bundle). That is expected.
 - While the installer runs, `deploy` samples the guest's memory every
