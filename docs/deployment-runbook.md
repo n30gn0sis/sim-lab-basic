@@ -1033,7 +1033,7 @@ firewall rule on the bridge) is a later hardening step.
     --media-size <GB> --bundle <bundle-dir> --install-conf <file> \
     --media-mnt <guest-mount-point>        # reads the hypervisor, changes nothing
 # then the same line with --yes instead of --dry-run, or one phase at a time:
-#   provision → deploy → verify → teardown
+#   provision → [storage] → deploy → verify → teardown
 ```
 
 - `provision` shows the clone gate (current · proposed · rollback). It writes
@@ -1043,6 +1043,18 @@ firewall rule on the bridge) is a later hardening step.
   not exactly the marker's run id. A clone whose `qm set` failed still
   qualifies, without its tag. `provision` also refuses when `--storage` already
   holds a volume of that VMID.
+- `storage` rehearses the R770's storage step (Step S). It runs only on a
+  clone of a template built with `template --layout r770`, and `all` includes
+  it exactly then. It pushes `r770-phase3-run.sh`, `r770-storage-apply.sh` and
+  `lib/common.sh` from the bundle's own `kit/scripts/` into
+  `/var/tmp/r770-e2e-storage` on the clone, runs `check`, runs `apply` only
+  when `check` refused nothing, and proves each of the eight mount points with
+  `findmnt`. Both transcripts land in `r770-evidence/` as
+  `r770-proxmox-e2e-<V>-storage-check-*.log` and `-storage-apply-*.log`.
+  `--storage-scale <PCT>` passes `STORAGE_TEST_SCALE_PCT` to both, so the
+  layout fits the clone's small volume group; the sizes are then not the
+  R770's, and the record must say so. A clone whose volume group already
+  holds any of the eight volumes is refused: run it again on a fresh clone.
 - `deploy` exits 2 on a first install, because `plan` reads READY WITH
   WARNINGS there (no Docker yet, no previous bundle). That is expected.
 - While the installer runs, `deploy` samples the guest's memory every
