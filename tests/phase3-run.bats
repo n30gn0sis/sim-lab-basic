@@ -56,6 +56,7 @@ p3() { PATH="$TEST_PATH" "$SCRIPT" "$@"; }
     [ "$status" -eq 0 ]
     expected="storage --grow-var
 storage --apply --lv lv_docker
+storage --apply --lv lv_containerd
 storage --apply --lv lv_index
 storage --apply --lv lv_staging
 storage --apply --lv lv_vms

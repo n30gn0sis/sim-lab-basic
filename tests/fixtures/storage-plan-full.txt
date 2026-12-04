@@ -11,6 +11,16 @@ CREATE  lv_docker 250G ext4 /var/lib/docker
         systemctl daemon-reload
         findmnt --verify --tab-file TMP/fstab
         mount --fstab TMP/fstab /var/lib/docker
+CREATE  lv_containerd 100G ext4 /var/lib/containerd
+        lvcreate --yes --wipesignatures y -n lv_containerd -L 100G ubuntu-vg0
+        mkfs.ext4 /dev/ubuntu-vg0/lv_containerd
+        mkdir -p /var/lib/containerd
+        chattr +i /var/lib/containerd
+        cp -p TMP/fstab TMP/fstab.pre-lv_containerd-<timestamp>
+        echo 'UUID=<uuid of /dev/ubuntu-vg0/lv_containerd> /var/lib/containerd ext4 noatime,nofail 0 2' >> TMP/fstab
+        systemctl daemon-reload
+        findmnt --verify --tab-file TMP/fstab
+        mount --fstab TMP/fstab /var/lib/containerd
 CREATE  lv_pcap 3328G xfs /data/pcap
         lvcreate --yes --wipesignatures y -n lv_pcap -L 3328G ubuntu-vg0
         mkfs.xfs /dev/ubuntu-vg0/lv_pcap
@@ -81,4 +91,4 @@ CREATE  lv_backup 250G xfs /srv/backup
         systemctl daemon-reload
         findmnt --verify --tab-file TMP/fstab
         mount --fstab TMP/fstab /srv/backup
-== VG free after this plan: 758.00G of 7153.00G ==
+== VG free after this plan: 658.00G of 7153.00G ==

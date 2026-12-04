@@ -55,6 +55,7 @@ MIN_FREE_PCT=5
 # name        GiB  fs   mount point
 LAYOUT="
 lv_docker     250  ext4 /var/lib/docker
+lv_containerd 100  ext4 /var/lib/containerd
 lv_pcap      3328  xfs  /data/pcap
 lv_index     1024  xfs  /data/index
 lv_staging    250  xfs  /data/staging
@@ -63,6 +64,14 @@ lv_gns3       400  xfs  /srv/gns3
 lv_work       200  xfs  /srv/work
 lv_backup     250  xfs  /srv/backup
 "
+
+# lv_containerd holds Docker's containerd image store (operator's decision of
+# 2026-12-04, after the probe rehearsal: with no volume there the import's
+# image store check warns and the installer never reports INSTALLED). The
+# bundle's images took 24 GiB on the probe's clone. They are no smaller on a
+# rehearsal clone, so a scaled layout never takes this row below the floor.
+SCALE_FLOOR_LV=lv_containerd
+SCALE_FLOOR_G=32
 
 usage() { usage_from_header 3; exit 0; }
 refuse() { printf 'REFUSE  %s\n' "$*"; exit 1; }  # pre-mutation checks only
@@ -82,9 +91,13 @@ scale_layout() {
     if awk -v s="$vgsize" -v f="$full" -v p="$MIN_FREE_PCT" 'BEGIN {exit !(s - f >= s*p/100)}'; then
         refuse "STORAGE_TEST_SCALE_PCT is set, but $VG (${vgsize}G) can hold the full layout (${full}G) with the ${MIN_FREE_PCT}% reserve floor — a scaled layout is for a rehearsal clone, never for this host; unset it; nothing changed"
     fi
-    LAYOUT=$(awk -v p="$pct" 'NF == 4 {g = int($2 * p / 100); if (g < 1) g = 1; print $1, g, $3, $4}' <<< "$LAYOUT")
+    local held
+    held=$(awk -v p="$pct" -v n="$SCALE_FLOOR_LV" -v f="$SCALE_FLOOR_G" '$1 == n {g = int($2 * p / 100); if (g < 1) g = 1; if (g < f) print g}' <<< "$LAYOUT")
+    LAYOUT=$(awk -v p="$pct" -v n="$SCALE_FLOOR_LV" -v f="$SCALE_FLOOR_G" \
+        'NF == 4 {g = int($2 * p / 100); if (g < 1) g = 1; if ($1 == n && g < f) g = f; print $1, g, $3, $4}' <<< "$LAYOUT")
     VAR_TARGET_G=$(( VAR_TARGET_G * pct / 100 )); [ "$VAR_TARGET_G" -ge 1 ] || VAR_TARGET_G=1
     echo "SCALED  layout at ${pct}% of the design (STORAGE_TEST_SCALE_PCT=${pct}): a rehearsal layout, NOT the R770's"
+    [ -z "$held" ] || echo "        $SCALE_FLOOR_LV is held at ${SCALE_FLOOR_G}G, not ${held}G: the bundle's images are no smaller on a clone"
 }
 
 layout_row() { awk -v n="$1" '$1 == n' <<< "$LAYOUT"; }

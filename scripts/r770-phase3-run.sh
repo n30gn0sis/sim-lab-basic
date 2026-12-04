@@ -36,8 +36,8 @@ STORAGE="${PHASE3_STORAGE:-$HERE/r770-storage-apply.sh}"
 SYS="${PHASE3_SYS:-/sys}"
 FSTAB="${PHASE3_FSTAB:-/etc/fstab}"
 VG=ubuntu-vg0
-LV_ORDER=(lv_docker lv_index lv_staging lv_vms lv_gns3 lv_work lv_backup lv_pcap)
-MOUNTS=(/var /var/lib/docker /data/index /data/staging /srv/vms /srv/gns3 /srv/work /srv/backup /data/pcap)
+LV_ORDER=(lv_docker lv_containerd lv_index lv_staging lv_vms lv_gns3 lv_work lv_backup lv_pcap)
+MOUNTS=(/var /var/lib/docker /var/lib/containerd /data/index /data/staging /srv/vms /srv/gns3 /srv/work /srv/backup /data/pcap)
 
 usage()  { usage_from_header 3; exit 0; }
 refuse() { printf 'REFUSE  %s\n' "$*"; exit 1; }
