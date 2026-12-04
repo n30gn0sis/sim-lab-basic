@@ -111,4 +111,5 @@ guest archives; and the `r770-staging-vm` transcripts of the test VM's stops
 and starts). `MANIFEST.sha256` of the bundle hashes to `fcb3bdcb…63775af5`.
 Still on the Proxmox host when this was written: test VM 9300 (holding the
 bundle), template 9800, bridge `vmbr9800`, the key file and the vendor
-snippets. Their removal, with its read-only proof, is recorded separately.
+snippets. Their removal, with its read-only proof, is recorded in
+[2026-12-04-proxmox-removal.md](2026-12-04-proxmox-removal.md).
