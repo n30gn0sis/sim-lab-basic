@@ -1040,7 +1040,7 @@ INST='/mnt/r770-media/bundle-fixture/kit/scripts/r770-install.sh'
 
 # ── storage: the R770's storage step on the clone, before the installer ─────
 
-@test "storage: the bundle's scripts pushed, check then apply, each of the eight mounts proven" {
+@test "storage: the bundle's scripts pushed, check then apply, each of the nine mounts proven" {
     kit_in_bundle; own_vm
     run e2e storage "${ST[@]}"
     echo "$output"; [ "$status" -eq 0 ]
@@ -1051,8 +1051,8 @@ INST='/mnt/r770-media/bundle-fixture/kit/scripts/r770-install.sh'
     [ "$seq" = "lvs --noheadings tar -C /var/tmp/r770-e2e-storage r770-phase3-run.sh check r770-phase3-run.sh apply findmnt " ]
     grep -q 'sudo env KIT_EVIDENCE_DIR=/var/tmp/r770-e2e-evidence bash /var/tmp/r770-e2e-storage/r770-phase3-run.sh check' "$STUB_LOG"
     ! grep -q 'STORAGE_TEST_SCALE_PCT' "$STUB_LOG"
-    [ "$(grep -c '^PASS  mounted: ' <<< "$output")" -eq 8 ]
-    for m in /var/lib/docker /data/pcap /data/index /data/staging /srv/vms /srv/gns3 /srv/work /srv/backup; do
+    [ "$(grep -c '^PASS  mounted: ' <<< "$output")" -eq 9 ]
+    for m in /var/lib/docker /var/lib/containerd /data/pcap /data/index /data/staging /srv/vms /srv/gns3 /srv/work /srv/backup; do
         [[ "$output" == *"PASS  mounted: $m "* ]]
     done
     [[ "$output" == *"PASS  storage check: the plan has no refusal"* && "$output" == *"PASS  storage apply: every volume made"* ]]
@@ -1061,10 +1061,11 @@ INST='/mnt/r770-media/bundle-fixture/kit/scripts/r770-install.sh'
     grep -q 'DONE    lv_pcap' "$KIT_EVIDENCE_DIR"/r770-proxmox-e2e-9771-storage-apply-*.log
 }
 
-@test "storage: the harness's mount list is the import preflight's" {
+@test "storage: the harness's mount list is the import preflight's plus the image store's" {
     want=$(sed -n 's/^LVS="\(.*\)"$/\1/p' "$BATS_TEST_DIRNAME/../scripts/r770-import-bundle.sh")
     have=$(sed -n 's/^STORAGE_MOUNTS=(\(.*\))$/\1/p' "$SCRIPT")
-    [ -n "$want" ]; [ "$want" = "$have" ]
+    [ -n "$want" ]; [ "/var/lib/containerd $want" = "$have" ]
+    grep -q '^STORAGE_LVS="lv_containerd lv_docker ' "$SCRIPT"
 }
 
 @test "storage --storage-scale: the setting reaches check and apply, and is said" {
@@ -1138,7 +1139,7 @@ INST='/mnt/r770-media/bundle-fixture/kit/scripts/r770-install.sh'
     echo "$output"; [ "$status" -eq 1 ]
     [[ "$output" == *"FAIL  storage apply"* ]]
     [[ "$output" == *"FAIL  not mounted: /srv/gns3"* && "$output" == *"FAIL  not mounted: /data/pcap"* ]]
-    [ "$(grep -c '^PASS  mounted: ' <<< "$output")" -eq 6 ]
+    [ "$(grep -c '^PASS  mounted: ' <<< "$output")" -eq 7 ]
     own_vm; : > "$STUB_LOG"
     UNMOUNTED="/srv/work" run e2e storage "${ST[@]}"
     [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  not mounted: /srv/work"* ]]

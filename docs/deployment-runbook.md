@@ -67,7 +67,10 @@ lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT      # identify the media — never a
 
 ## Step S — storage, before the installer  *(GATED: it creates filesystems)*
 
-The import preflight refuses a host without the storage layout's eight mounts.
+The storage layout has nine mounts. The import preflight refuses a host
+without eight of them; the ninth, `/var/lib/containerd`, holds the container
+images, and without it the installer's image store check warns and the run
+never ends INSTALLED (probe rehearsal, 2026-12-04).
 On the R770 they are made once, by the two storage scripts the bundle carries
 in `kit/scripts/`. Neither names a block device: both act only inside the
 volume group `ubuntu-vg0`.
@@ -904,7 +907,7 @@ data disk with serial `r770e2edata`, plus `/var/lib/containerd`, as in the
 `template --layout r770` builds the other kind of template, for rehearsing
 the R770's storage step. Its clones boot with only the volume group
 `ubuntu-vg0` on the data disk and a 1 GiB stand-in `lv-var` mounted at
-`/mnt/lv-var-standin`; the eight volumes are then made on the clone by
+`/mnt/lv-var-standin`; the nine volumes are then made on the clone by
 `scripts/r770-phase3-run.sh`, as on the R770. `/var` stays on the clone's
 root disk. A template has one layout for its whole life: to change it, remove
 the template (`qm destroy <T> --purge 1`, with no clone of it still wanted)
@@ -1052,13 +1055,13 @@ firewall rule on the bridge) is a later hardening step.
   it exactly then. It pushes `r770-phase3-run.sh`, `r770-storage-apply.sh` and
   `lib/common.sh` from the bundle's own `kit/scripts/` into
   `/var/tmp/r770-e2e-storage` on the clone, runs `check`, runs `apply` only
-  when `check` refused nothing, and proves each of the eight mount points with
+  when `check` refused nothing, and proves each of the nine mount points with
   `findmnt`. Both transcripts land in `r770-evidence/` as
   `r770-proxmox-e2e-<V>-storage-check-*.log` and `-storage-apply-*.log`.
   `--storage-scale <PCT>` passes `STORAGE_TEST_SCALE_PCT` to both, so the
   layout fits the clone's small volume group; the sizes are then not the
   R770's, and the record must say so. A clone whose volume group already
-  holds any of the eight volumes is refused: run it again on a fresh clone.
+  holds any of the nine volumes is refused: run it again on a fresh clone.
 - `--pool-limit <PCT>` is the operator's guard on a thin pool: `provision`
   and `deploy` read the storage's use on the Proxmox host and refuse to go on
   above it. It has no default, so without it the pool's use is not judged.

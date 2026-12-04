@@ -110,9 +110,9 @@
 # ubuntu-vg0 and nothing of the lab's in it): it pushes the two storage
 # scripts and their library FROM THE BUNDLE's kit/scripts/, the copies the
 # R770 will run, into /var/tmp/r770-e2e-storage on the clone, runs `check`,
-# then `apply` only when check refused nothing, and proves each of the eight
+# then `apply` only when check refused nothing, and proves each of the nine
 # mount points with findmnt. Both transcripts are kept in r770-evidence/ on
-# THIS machine. A clone whose volume group already holds any of the eight
+# THIS machine. A clone whose volume group already holds any of the nine
 # volumes is refused with nothing pushed. `all` runs storage between
 # provision and deploy exactly when the template's cicustom line names the
 # r770 layout's vendor file, and never otherwise.
@@ -187,9 +187,9 @@ POOL_LIMIT=""                   # --pool-limit: empty means the storage's use is
 STORAGE_SCALE=""                # --storage-scale: empty means the storage scripts run unscaled
 STORAGE_DIR="/var/tmp/r770-e2e-storage"      # where the bundle's storage scripts land in the guest
 STORAGE_VG="ubuntu-vg0"
-STORAGE_LVS="lv_docker lv_pcap lv_index lv_staging lv_vms lv_gns3 lv_work lv_backup"
-# the import preflight's list (scripts/r770-import-bundle.sh LVS); a test keeps the two equal
-STORAGE_MOUNTS=(/var/lib/docker /data/pcap /data/index /data/staging /srv/vms /srv/gns3 /srv/work /srv/backup)
+STORAGE_LVS="lv_containerd lv_docker lv_pcap lv_index lv_staging lv_vms lv_gns3 lv_work lv_backup"
+# the import preflight's list (scripts/r770-import-bundle.sh LVS) plus the image store's volume; a test keeps them in step
+STORAGE_MOUNTS=(/var/lib/containerd /var/lib/docker /data/pcap /data/index /data/staging /srv/vms /srv/gns3 /srv/work /srv/backup)
 R770_SNIPPET="r770-e2e-vendor-r770.yaml"     # r770-proxmox-prep.sh's vendor file for --layout r770
 INSTALLER_ENV_ARGS=()           # --installer-env, as given; checked by installer_env_check
 INSTALLER_ENV=("KIT_EVIDENCE_DIR=$GUEST_EVIDENCE")   # what the guest's installer is started with

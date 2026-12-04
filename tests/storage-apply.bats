@@ -78,13 +78,14 @@ fstab_unchanged() { cmp "$STORAGE_FSTAB" "$BATS_TEST_TMPDIR/fstab.orig"; }
 
 # ── plan mode ────────────────────────────────────────────────────────────────
 
-@test "plan on the discovered VG proposes the grow and all eight LVs, changes nothing" {
+@test "plan on the discovered VG proposes the grow and all nine LVs, changes nothing" {
     run apply_script --plan
     echo "$output"
     [ "$status" -eq 0 ]
     [[ "$output" == *"GROW    lv-var"* ]]
-    [ "$(grep -c '^CREATE  ' <<< "$output")" -eq 8 ]
+    [ "$(grep -c '^CREATE  ' <<< "$output")" -eq 9 ]
     [[ "$output" == *"lvcreate --yes --wipesignatures y -n lv_pcap -L 3328G ubuntu-vg0"* ]]
+    [[ "$output" == *"CREATE  lv_containerd 100G ext4 /var/lib/containerd"* ]]
     no_mutations
     fstab_unchanged
 }
@@ -129,13 +130,15 @@ fstab_unchanged() { cmp "$STORAGE_FSTAB" "$BATS_TEST_TMPDIR/fstab.orig"; }
 
 # ── layout drift guard ───────────────────────────────────────────────────────
 # The table in the script owns the layout. The import preflight demands a
-# mount for each of its rows, by its own list; this keeps the two in step.
+# mount for each of its rows by its own list, except the image store's:
+# /var/lib/containerd is judged by the import's image store check instead
+# (operator's D7 decision, 2026-12-04). This keeps the two in step.
 
-@test "the layout's mount points are exactly the import preflight's volumes" {
-    want="$(sed -n 's/^LVS="\(.*\)"$/\1/p' "$BATS_TEST_DIRNAME/../scripts/r770-import-bundle.sh" | tr ' ' '\n' | sort)"
+@test "the layout's mount points are the import preflight's volumes plus the image store's" {
+    want="$( { sed -n 's/^LVS="\(.*\)"$/\1/p' "$BATS_TEST_DIRNAME/../scripts/r770-import-bundle.sh" | tr ' ' '\n'; echo /var/lib/containerd; } | sort)"
     have="$(sed -n '/^LAYOUT="/,/^"$/p' "$SCRIPT" | awk 'NF == 4 {print $4}' | sort)"
     echo "import:"; echo "$want"; echo "layout:"; echo "$have"
-    [ "$(wc -l <<< "$have")" -eq 8 ]
+    [ "$(wc -l <<< "$have")" -eq 9 ]
     [ "$want" = "$have" ]
 }
 
@@ -394,18 +397,45 @@ clone_vg() {  # the rehearsal clone's shape: a 460 GiB volume group, a 1 GiB lv-
     diff <(sed "s|$BATS_TEST_TMPDIR|TMP|g" <<< "$output") "$BATS_TEST_DIRNAME/fixtures/storage-plan-full.txt"
 }
 
-@test "scale 7 on the clone: banner first, every row and the lv-var target shrunk alike" {
+@test "scale 6 on the clone: banner first, every row and the lv-var target shrunk alike" {
+    clone_vg
+    STORAGE_TEST_SCALE_PCT=6 run apply_script --plan
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "SCALED  layout at 6% of the design (STORAGE_TEST_SCALE_PCT=6): a rehearsal layout, NOT the R770's" ]
+    [[ "$output" == *"GROW    lv-var 1.00G -> 3G"* ]]
+    [[ "$output" == *"CREATE  lv_docker 15G ext4 /var/lib/docker"* ]]
+    [[ "$output" == *"CREATE  lv_pcap 199G xfs /data/pcap"* ]]
+    [[ "$output" == *"CREATE  lv_index 61G xfs /data/index"* ]]
+    [[ "$output" == *"CREATE  lv_work 12G xfs /srv/work"* ]]
+    [ "$(grep -c '^CREATE  ' <<< "$output")" -eq 9 ]
+    no_mutations; fstab_unchanged
+}
+
+# The bundle's images are the same size on a clone as on the R770, so the
+# image store's volume is the one row a percentage cannot shrink at will.
+@test "scale: lv_containerd is held at 32 GiB, said under the banner, and scales freely above it" {
+    clone_vg
+    STORAGE_TEST_SCALE_PCT=6 run apply_script --plan
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [ "${lines[1]}" = "        lv_containerd is held at 32G, not 6G: the bundle's images are no smaller on a clone" ]
+    [[ "$output" == *"CREATE  lv_containerd 32G ext4 /var/lib/containerd"* ]]
+    echo 4000 > "$S/vg_size"; echo 3999 > "$S/vg_free"
+    STORAGE_TEST_SCALE_PCT=50 run apply_script --plan
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"CREATE  lv_containerd 50G ext4 /var/lib/containerd"* ]]
+    [[ "$output" != *"is held at"* ]]
+    no_mutations; fstab_unchanged
+}
+
+@test "scale 7 with the image store's volume no longer fits the clone: the plan refuses on the reserve floor" {
     clone_vg
     STORAGE_TEST_SCALE_PCT=7 run apply_script --plan
     echo "$output"
-    [ "$status" -eq 0 ]
-    [ "${lines[0]}" = "SCALED  layout at 7% of the design (STORAGE_TEST_SCALE_PCT=7): a rehearsal layout, NOT the R770's" ]
-    [[ "$output" == *"GROW    lv-var 1.00G -> 3G"* ]]
-    [[ "$output" == *"CREATE  lv_docker 17G ext4 /var/lib/docker"* ]]
-    [[ "$output" == *"CREATE  lv_pcap 232G xfs /data/pcap"* ]]
-    [[ "$output" == *"CREATE  lv_index 71G xfs /data/index"* ]]
-    [[ "$output" == *"CREATE  lv_work 14G xfs /srv/work"* ]]
-    [ "$(grep -c '^CREATE  ' <<< "$output")" -eq 8 ]
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"reserve floor"* ]]
     no_mutations; fstab_unchanged
 }
 
@@ -454,12 +484,12 @@ clone_vg() {  # the rehearsal clone's shape: a 460 GiB volume group, a 1 GiB lv-
 }
 
 @test "scale refused at the boundary: a volume group one GiB past the full layout plus the floor" {
-    # full layout 6202 + lv-var 50 = 6252; 6582 leaves 330, the floor is 329.1
-    echo 6582 > "$S/vg_size"; echo 6581 > "$S/vg_free"
+    # full layout 6302 + lv-var 50 = 6352; 6687 leaves 335, the floor is 334.35
+    echo 6687 > "$S/vg_size"; echo 6686 > "$S/vg_free"
     STORAGE_TEST_SCALE_PCT=50 run apply_script --plan
     [ "$status" -eq 1 ]
     [[ "$output" == *"REFUSE"*"STORAGE_TEST_SCALE_PCT"* ]]
-    echo 6581 > "$S/vg_size"; echo 6580 > "$S/vg_free"     # leaves 329, under the floor of 329.05
+    echo 6686 > "$S/vg_size"; echo 6685 > "$S/vg_free"     # leaves 334, under the floor of 334.3
     STORAGE_TEST_SCALE_PCT=50 run apply_script --plan
     [[ "${lines[0]}" == "SCALED  layout at 50%"* ]]
 }
