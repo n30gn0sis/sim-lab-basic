@@ -253,3 +253,10 @@ real_bundle() {
     [ "$status" -eq 0 ]
     [[ "$output" != *"one release"* ]]
 }
+
+@test "the bundle's apt list carries no monitoring package" {
+    # comments explaining the 2026-09-21 trim are allowed; package names are not
+    run grep -nE '^[[:space:]]+[a-z0-9 .-]*(prometheus|grafana|alertmanager|cadvisor|node[-_]exporter)' staging/r770-offline-fetch.sh
+    echo "$output"
+    [ "$status" -ne 0 ]
+}

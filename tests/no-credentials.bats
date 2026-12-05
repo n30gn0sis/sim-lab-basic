@@ -26,7 +26,7 @@ in_work_tree() { git rev-parse --is-inside-work-tree >/dev/null 2>&1; }
     ignored r770-evidence/
     ignored r770-evidence/import-bundle-host-0.log
     ignored etc/lab/secrets/malcolm-admin.pw
-    ignored grafana-admin.env
+    ignored gns3-admin.env
     ignored something.rendered
     ignored bundle-20260908/
     ignored .claude/settings.local.json
