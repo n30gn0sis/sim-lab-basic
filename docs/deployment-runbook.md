@@ -927,7 +927,8 @@ A capture bridge has no physical port and no address on the host, and its
 ageing time is 0: it learns nothing, so every frame put onto it reaches the
 guest's NIC, as a tap would deliver it. `--capture-bridge2` adds the second
 capture NIC as `net6`, the first NIC Proxmox places on the guest's second PCI
-bus. Not yet run on a Proxmox host.
+bus. Run on a Proxmox host on 2026-12-05
+(`docs/rehearsals/2026-12-05-proxmox-capture.md`).
 
 - [ ] A **template VM** (`template: 1`) of Ubuntu 24.04 with a cloud-init
       drive. It must already carry what the import preflight demands of the
@@ -1074,7 +1075,8 @@ firewall rule on the bridge) is a later hardening step.
   a link that goes silent after the send would never be indexed by Arkime. With a `CIDR2` the
   guest is rebooted and proven again, untouched: ports, `gns3`, the
   management path, a second send. `--mgmt-ping` makes `deploy` ping the
-  guest for as long as the installer runs. Not yet run on a Proxmox host.
+  guest for as long as the installer runs. Run on a Proxmox host on 2026-12-05
+(`docs/rehearsals/2026-12-05-proxmox-capture.md`).
 
 - `provision` shows the clone gate (current · proposed · rollback). It writes
   a run marker to `r770-evidence/` **before** it clones. `qm clone` itself
