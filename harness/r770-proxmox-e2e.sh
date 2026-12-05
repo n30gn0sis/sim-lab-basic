@@ -186,7 +186,9 @@
 # receive counter must rise by all but 0.5 % of them (the tap's tx_dropped on
 # the host is recorded beside it: a full ring shows only there); (5) the
 # clone's r770-validate.sh must find every range in Malcolm, in Arkime's
-# sessions and in Zeek's, within --capture-wait; (6) with a CIDR2, the guest
+# sessions and in Zeek's, within --capture-wait, while a few packets in
+# 198.18.0.0/24 a minute keep each link from going silent (Malcolm closes a
+# PCAP file only when a packet arrives after its rotation time); (6) with a CIDR2, the guest
 # is rebooted and, untouched, must show the capture ports prepared, GNS3
 # active, the management path unchanged, and a second send captured. Sockets'
 # own drop counters inside Malcolm's containers are not read.
@@ -232,6 +234,8 @@ CAPTURE_FEEDS=()                # --capture-feed, as given
 CAP_COUNT=60000; CAP_PPS=1000; CAP_WAIT=""; REBOOT_WAIT=900; MGMT_PING=0
 SENDER="$(dirname "${BASH_SOURCE[0]}")/lib/marker-send.py"
 PING_PID=""
+READY_FEEDS=()
+NUDGE_CIDR="198.18.0.0/24"     # RFC 2544's range: the packets that only keep a quiet capture link's PCAP rotating
 POOL_LIMIT=""                   # --pool-limit: empty means the storage's use is never judged
 STORAGE_SCALE=""                # --storage-scale: empty means the storage scripts run unscaled
 STORAGE_DIR="/var/tmp/r770-e2e-storage"      # where the bundle's storage scripts land in the guest
@@ -942,11 +946,23 @@ feed_send() {
     out="$got of $sent packets in $4 arrived on $2 (tap $3 dropped $([ "$td0" -ge 0 ] && [ "$td1" -ge 0 ] && echo $((td1 - td0)) || echo '?'))"
     if [ $((lost * 200)) -lt "$sent" ]; then pass "feed $1: $out"; else fail "feed $1: $out — $lost lost is 0.5 % or more"; fi
 }
+# feeds_nudge — a few packets outside every marker range onto each feed. Malcolm's
+# netsniff-ng closes a PCAP file only when a packet arrives after its rotation
+# time: on a link that went silent after the send, the file stays open and
+# Arkime never indexes it (seen on the first run, 2026-12-05).
+feeds_nudge() {
+    local f br
+    for f in "${READY_FEEDS[@]}"; do
+        br=${f%%:*}
+        pve python3 - "$br" "$NUDGE_CIDR" 5 5 < "$SENDER" >/dev/null 2>&1 || note "could not nudge $br — an idle capture file may stay open"
+    done
+}
 # markers_wait <validate> <since> <limit> "<cidr> ..." — until Malcolm shows every range, or the limit
 markers_wait() {
     local waited=0 rc out
     if [ "$DRY" = "1" ]; then note "DRY-RUN: in the guest, every 60s for up to ${3}s: sudo $1 --area capture --capture-marker '$4' --marker-since $2"; return 0; fi
     while :; do
+        feeds_nudge
         rc=0; out=$(guest sudo env "KIT_EVIDENCE_DIR=$GUEST_EVIDENCE" "$1" --area capture --capture-marker "'$4'" --marker-since "$2" --out "$CAPTURE_OUT" --non-interactive 2>&1) || rc=$?
         case "$rc" in 0|2) printf '%s\n' "$out" | grep -E '^(PASS|WARN|FAIL|SKIP) ' || true
                            pass "Malcolm shows $4 in Arkime's sessions and in Zeek's (after ${waited}s)"; return 0 ;; esac
@@ -960,6 +976,7 @@ markers_wait() {
 cmd_capture() {
     local f br ifn n1 n2 validate capports out rc since limit rot all1="" all2="" ok=1 waited
     local -a ready=()
+    READY_FEEDS=()
     banner "capture — the capture ports of VM $VMID, proven from outside"
     [ "${#CAPTURE_FEEDS[@]}" -gt 0 ] || die "capture needs --capture-feed BR:IF:CIDR[:CIDR2], once per capture NIC"
     [ -r "$SENDER" ] || die "the sender is not beside this script: $SENDER"
@@ -989,6 +1006,7 @@ cmd_capture() {
         IFS=: read -r br ifn n1 n2 <<< "$f"
         if feed_ready "$br" "$ifn"; then ready+=("$br:$ifn:$F_TAP:$n1:$n2"); all1="$all1${all1:+ }$n1"; [ -z "$n2" ] || all2="$all2${all2:+ }$n2"; else ok=0; fi
     done
+    READY_FEEDS=("${ready[@]}")
     if [ "$ok" = "0" ]; then ping_judge capture "during capture"; note "nothing was sent"; footer "capture"; fi
 
     # (4) and (5): send, count, then find the ranges in Malcolm
@@ -1227,6 +1245,7 @@ valid --reboot-wait "$REBOOT_WAIT" '^[0-9]{1,5}$'
 for f in "${CAPTURE_FEEDS[@]}"; do
     [[ $f =~ ^[A-Za-z][A-Za-z0-9_.-]{0,14}:[A-Za-z][A-Za-z0-9_.-]{0,14}:([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}(:([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2})?$ ]] \
         || die "--capture-feed '$f' is not acceptable (BRIDGE:IF:CIDR, or BRIDGE:IF:CIDR:CIDR2 for the reboot proof)"
+    case "$f" in *:198.18.*) die "--capture-feed '$f': 198.18.0.0/15 is the range capture keeps the links awake with — mark with another" ;; esac
 done
 installer_env_check
 [ -n "$TEMPLATE" ] && [ "$TEMPLATE" = "$VMID" ] && die "--vmid and --template-vmid are the same — the template is never a clone target"

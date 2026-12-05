@@ -1068,7 +1068,10 @@ firewall rule on the bridge) is a later hardening step.
   Proxmox host, puts a counted set of marked packets onto each capture
   bridge; the guest NIC's receive counter must show all but 0.5 % of them,
   and the clone's `r770-validate.sh --capture-marker` must find each range in
-  Malcolm, waiting the PCAP rotation period plus 180 s. With a `CIDR2` the
+  Malcolm, waiting the PCAP rotation period plus 180 s. While it waits it
+  sends a few packets a minute in `198.18.0.0/24` onto each bridge: Malcolm
+  closes a PCAP file only when a packet arrives after its rotation time, so
+  a link that goes silent after the send would never be indexed by Arkime. With a `CIDR2` the
   guest is rebooted and proven again, untouched: ports, `gns3`, the
   management path, a second send. `--mgmt-ping` makes `deploy` ping the
   guest for as long as the installer runs. Not yet run on a Proxmox host.

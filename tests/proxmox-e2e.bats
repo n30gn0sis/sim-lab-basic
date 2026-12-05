@@ -1398,6 +1398,17 @@ cap_vm() {  # a deployed clone with its baseline, two capture NICs, each on a br
     [ "$status" -eq 1 ]; [[ "$output" == *"after 60s"* ]]
 }
 
+@test "capture keeps each quiet link awake while it waits: a few packets outside the marker ranges before every lookup" {
+    cap_vm
+    FOUND_AT=3 RX_STEP=60000 run e2e capture "${GU[@]}" "${F1[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    [ "$(grep -c 'python3 - vmbr8 198.18.0.0/24 5 5' "$STUB_LOG")" -eq 3 ]      # one per lookup
+    # the first nudge comes after the marked send, never before it
+    [ "$(grep -n 'python3 - vmbr8 198.51.100.0/24' "$STUB_LOG" | cut -d: -f1)" -lt "$(grep -n 'python3 - vmbr8 198.18.0.0/24' "$STUB_LOG" | head -1 | cut -d: -f1)" ]
+    run e2e capture "${GU[@]}" --capture-feed vmbr8:ens19:198.18.0.0/24
+    [ "$status" -eq 1 ]; [[ "$output" == *"keeps the links awake"* ]]
+}
+
 @test "capture with a CIDR2 reboots the guest and proves it again untouched: ports, gns3, management, a second send" {
     cap_vm
     RX_STEP=60000 run e2e capture "${GU[@]}" "${F2[@]}"
