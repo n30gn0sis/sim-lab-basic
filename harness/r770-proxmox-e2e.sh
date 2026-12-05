@@ -20,6 +20,10 @@
 #                       [--mem-floor MIB] [--abort-silent N]
 #   r770-proxmox-e2e.sh verify    --pve H --vmid V --guest-ip CIDR --guest-user U
 #                       [--mgmt-peer IP]
+#   r770-proxmox-e2e.sh capture   --pve H --vmid V --guest-ip CIDR --guest-user U
+#                       --capture-feed BR:IF:CIDR[:CIDR2] [--capture-feed ...]
+#                       [--capture-count N] [--capture-pps N]
+#                       [--capture-wait SECS] [--reboot-wait SECS]
 #   r770-proxmox-e2e.sh teardown  --pve H --vmid V                  (GATED: destroy)
 #   r770-proxmox-e2e.sh all       every flag above; teardown is ALWAYS attempted
 #
@@ -100,6 +104,29 @@
 #                      A figure that cannot be read is a refusal, not a pass.
 #                      deploy takes the storage from --storage, or from the
 #                      run marker provision wrote
+#   --capture-feed BR:IF:CIDR[:CIDR2]
+#                      capture, all: one capture stand-in. BR is its host-only
+#                      capture bridge on the Proxmox host (made by
+#                      r770-proxmox-prep.sh capture-bridge), IF the guest NIC
+#                      on it (one of install.conf's CAPTURE_IFS), CIDR the
+#                      IPv4 range its marked packets carry. With CIDR2 the
+#                      guest is rebooted after the first proof and a second
+#                      send, in CIDR2, must be captured with nobody touching
+#                      the guest. Give the option once per capture NIC; all
+#                      runs capture after verify exactly when it is given
+#   --capture-count N  packets sent per feed and per send (default 60000)
+#   --capture-pps N    packets a second (default 1000)
+#   --capture-wait SECS
+#                      how long capture waits for the ranges to show in
+#                      Malcolm before it FAILs (default: the guest's PCAP
+#                      rotation period plus 180: Arkime indexes a PCAP file
+#                      only once it closes)
+#   --reboot-wait SECS how long capture waits for the rebooted guest to
+#                      answer ssh again (default 900)
+#   --mgmt-ping        deploy, all: ping the guest's management address from
+#                      the Proxmox host once a second for as long as the
+#                      installer runs, and FAIL deploy when a reply is
+#                      missing. capture always does this
 #   --yes / --non-interactive / --dry-run   as everywhere in the kit
 #
 #   0  done · 2  done with warnings · 1  refused or failed
@@ -147,6 +174,23 @@
 # The clone's memory size is not set here: it is the template's, given to
 # harness/r770-proxmox-prep.sh template --memory MIB.
 #
+# Capture: `capture` proves the capture ports of an installed clone from the
+# outside. In order: (1) the management port is offered to the kit's capture
+# step under --dry-run and must be refused; (2) the management path is
+# compared with the baseline deploy recorded before the installer ran
+# (address, link state, its routes, netplan's hash) and pinged from the
+# Proxmox host once a second, where no reply may be missing; (3) each feed's
+# bridge must be host-only with ageing time 0 and hold this clone's tap; (4)
+# harness/lib/marker-send.py, piped to python3 ON THE PROXMOX HOST, puts
+# --capture-count marked packets onto each bridge, and the guest NIC's
+# receive counter must rise by all but 0.5 % of them (the tap's tx_dropped on
+# the host is recorded beside it: a full ring shows only there); (5) the
+# clone's r770-validate.sh must find every range in Malcolm, in Arkime's
+# sessions and in Zeek's, within --capture-wait; (6) with a CIDR2, the guest
+# is rebooted and, untouched, must show the capture ports prepared, GNS3
+# active, the management path unchanged, and a second send captured. Sockets'
+# own drop counters inside Malcolm's containers are not read.
+#
 # ssh: every run writes its own ssh config, r770-evidence/r770-proxmox-e2e-
 # <pve>-<vmid>.ssh_config, from the arguments alone, and every ssh call goes
 # through it with -F, so the operator's ~/.ssh/config is neither read nor
@@ -183,6 +227,11 @@ PVE_ALIAS="r770-e2e-pve"       # the hypervisor's Host in the per-run ssh config
 GUEST_EVIDENCE="/var/tmp/r770-e2e-evidence"
 VERIFY_OUT="/var/tmp/r770-e2e-verify"        # r770-validate.sh --out, as agreed for #2
 GUEST_CONF="/etc/lab/install.conf"
+CAPTURE_OUT="/var/tmp/r770-e2e-capture"      # r770-validate.sh --out for the capture phase
+CAPTURE_FEEDS=()                # --capture-feed, as given
+CAP_COUNT=60000; CAP_PPS=1000; CAP_WAIT=""; REBOOT_WAIT=900; MGMT_PING=0
+SENDER="$(dirname "${BASH_SOURCE[0]}")/lib/marker-send.py"
+PING_PID=""
 POOL_LIMIT=""                   # --pool-limit: empty means the storage's use is never judged
 STORAGE_SCALE=""                # --storage-scale: empty means the storage scripts run unscaled
 STORAGE_DIR="/var/tmp/r770-e2e-storage"      # where the bundle's storage scripts land in the guest
@@ -754,7 +803,10 @@ cmd_deploy() {
         2) warn "installer plan: READY WITH WARNINGS — expected on a first install (no Docker yet, no previous bundle)" ;;
         *) fail "installer plan refused (exit $rc) — nothing was installed"; collect deploy "$GUEST_EVIDENCE"; footer "deploy" ;;
     esac
+    mgmt_baseline
+    [ "$MGMT_PING" != "1" ] || ping_start install
     rc=0; run_installer "$inst" || rc=$?
+    [ "$MGMT_PING" != "1" ] || ping_judge install "while the installer ran"
     note "guest memory log: $MEMLOG ($SAMPLES sample(s), $UNANSWERED unanswered)"
     if [ -n "$ABORT_WHY" ]; then
         fail "installer run aborted: $ABORT_WHY — the install is partial; the memory log says what held the memory"
@@ -770,6 +822,21 @@ cmd_deploy() {
 }
 
 # ── verify ──────────────────────────────────────────────────────────────────
+# guest_conf — the clone's install.conf, as deploy wrote it: G_CAP G_BR G_MIF G_MCIDR G_BUNDLE
+guest_conf() {
+    local conf
+    conf=$(guest sudo cat "$GUEST_CONF" 2>/dev/null) || conf=""
+    [ -n "$conf" ] || die "cannot read $GUEST_CONF in the guest — run deploy first"
+    G_CAP=$(conf_val "$conf" CAPTURE_IFS); G_BR=$(conf_val "$conf" LAB_BRIDGE)
+    G_MIF=$(conf_val "$conf" MGMT_IF); G_MCIDR=$(conf_val "$conf" MGMT_CIDR); G_BUNDLE=$(conf_val "$conf" BUNDLE)
+    valid "CAPTURE_IFS" "$G_CAP" '^[A-Za-z0-9_.-]+( [A-Za-z0-9_.-]+)*$'
+    valid "LAB_BRIDGE" "$G_BR" '^[A-Za-z0-9_.-]+$'
+    valid "MGMT_IF" "$G_MIF" '^[A-Za-z0-9_.-]+$'
+    valid "MGMT_CIDR" "$G_MCIDR" '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$'
+    valid "BUNDLE" "$G_BUNDLE" '^/[A-Za-z0-9_./-]+$'
+    { [ -n "$G_CAP" ] && [ -n "$G_BR" ] && [ -n "$G_MIF" ] && [ -n "$G_MCIDR" ] && [ -n "$G_BUNDLE" ]; } \
+        || die "$GUEST_CONF lacks one of CAPTURE_IFS LAB_BRIDGE MGMT_IF MGMT_CIDR BUNDLE"
+}
 conf_val() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | tail -1 | tr -d '\r' | sed 's/^"\(.*\)"$/\1/'; }
 cmd_verify() {
     local conf cap br mif mcidr bundle validate rc args
@@ -780,17 +847,8 @@ cmd_verify() {
         note "DRY-RUN: read $GUEST_CONF in the guest, then sudo /srv/bundles/<bundle>/kit/scripts/r770-validate.sh --area host --area network --area portal --area airgap --mgmt-if <MGMT_IF> --mgmt-cidr <MGMT_CIDR> --capture-ifs <CAPTURE_IFS> --lab-bridge <LAB_BRIDGE>${MGMT_PEER:+ --mgmt-peer $MGMT_PEER} --out $VERIFY_OUT --non-interactive"
         footer "verify"
     fi
-    conf=$(guest sudo cat "$GUEST_CONF" 2>/dev/null) || conf=""
-    [ -n "$conf" ] || die "cannot read $GUEST_CONF in the guest — run deploy first"
-    cap=$(conf_val "$conf" CAPTURE_IFS); br=$(conf_val "$conf" LAB_BRIDGE)
-    mif=$(conf_val "$conf" MGMT_IF); mcidr=$(conf_val "$conf" MGMT_CIDR); bundle=$(conf_val "$conf" BUNDLE)
-    valid "CAPTURE_IFS" "$cap" '^[A-Za-z0-9_.-]+( [A-Za-z0-9_.-]+)*$'
-    valid "LAB_BRIDGE" "$br" '^[A-Za-z0-9_.-]+$'
-    valid "MGMT_IF" "$mif" '^[A-Za-z0-9_.-]+$'
-    valid "MGMT_CIDR" "$mcidr" '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$'
-    valid "BUNDLE" "$bundle" '^/[A-Za-z0-9_./-]+$'
-    { [ -n "$cap" ] && [ -n "$br" ] && [ -n "$mif" ] && [ -n "$mcidr" ] && [ -n "$bundle" ]; } \
-        || die "$GUEST_CONF lacks one of CAPTURE_IFS LAB_BRIDGE MGMT_IF MGMT_CIDR BUNDLE"
+    guest_conf
+    cap=$G_CAP; br=$G_BR; mif=$G_MIF; mcidr=$G_MCIDR; bundle=$G_BUNDLE
     validate="/srv/bundles/$(basename "$bundle")/kit/scripts/r770-validate.sh"
     # --capture-ifs travels through the guest's shell: single-quoted so its spaces stay one argument
     args=(--area host --area network --area portal --area airgap --mgmt-if "$mif" --mgmt-cidr "$mcidr"
@@ -814,6 +872,168 @@ cmd_verify() {
     collect verify "$VERIFY_OUT"
     collect verify-logs "$GUEST_EVIDENCE"
     footer "verify"
+}
+
+# ── capture ─────────────────────────────────────────────────────────────────
+# The management path, as the guest has it: address, link state, the routes
+# through it, the default route, netplan's hash. Other interfaces' routes are
+# left out on purpose: the install adds docker's and the lab's.
+mgmt_file() { printf '%s/r770-proxmox-e2e-%s-%s-mgmt-baseline.txt' "$STATE_DIR" "$PVE" "$VMID"; }
+mgmt_snap() {  # mgmt_snap <mgmt-if>
+    guest "ip -o -4 addr show dev $1 | awk '{print \$2, \$4}'; cat /sys/class/net/$1/operstate; ip -4 route show dev $1; ip -4 route show default; sudo sha256sum /etc/netplan/*.yaml" 2>/dev/null
+}
+mgmt_baseline() {  # deploy, before the installer: what capture later compares against
+    local mif snap
+    mif=$(conf_val "$CONF_BODY" MGMT_IF)
+    case "$mif" in ''|*[!A-Za-z0-9_.-]*) note "management baseline not taken: the install.conf names no usable MGMT_IF"; return 0 ;; esac
+    snap=$(mgmt_snap "$mif") || snap=""
+    if [ -n "$snap" ]; then printf '%s\n' "$snap" > "$(mgmt_file)"; note "management baseline recorded: $(mgmt_file)"
+    else rm -f "$(mgmt_file)"; note "management baseline not taken: the guest printed nothing for $mif"; fi
+}
+mgmt_same() {  # mgmt_same <mgmt-if> <when> — PASS only when the path reads exactly as the baseline
+    local now
+    [ -s "$(mgmt_file)" ] || { fail "management path $2: no baseline to compare with ($(mgmt_file)) — deploy records it before the installer runs"; return 0; }
+    now=$(mgmt_snap "$1") || now=""
+    [ -n "$now" ] || { fail "management path $2: the guest printed nothing for $1 — not proven unchanged"; return 0; }
+    if [ "$now" = "$(cat "$(mgmt_file)")" ]; then pass "management path $2: address, link, routes and netplan are as before the install"
+    else fail "management path $2: differs from the baseline — diff $(mgmt_file) against: $(printf '%s' "$now" | tr '\n' ';')"; fi
+}
+ping_log() { printf '%s/r770-proxmox-e2e-%s-%s-ping-%s.log' "$STATE_DIR" "$PVE" "$VMID" "$1"; }
+ping_start() {  # ping_start <tag> — the Proxmox host pings the guest once a second until ping_judge
+    if [ "$DRY" = "1" ]; then note "DRY-RUN: ping ${GUEST_IP%/*} from $PVE once a second ($1)"; return 0; fi
+    pve ping -n -O -i 1 "${GUEST_IP%/*}" > "$(ping_log "$1")" 2>&1 &
+    PING_PID=$!
+}
+ping_judge() {  # ping_judge <tag> <what> — stop the ping; no reply may be missing
+    local log got missing
+    [ "$DRY" = "1" ] && return 0
+    log=$(ping_log "$1")
+    if [ -n "$PING_PID" ]; then kill "$PING_PID" 2>/dev/null || true; wait "$PING_PID" 2>/dev/null || true; PING_PID=""; fi
+    got=$(grep -c 'bytes from' "$log" 2>/dev/null || true); missing=$(grep -c 'no answer yet' "$log" 2>/dev/null || true)
+    if [ "${got:-0}" -eq 0 ]; then fail "management ping $2: no reply was recorded ($log) — the path is not proven up"
+    elif [ "${missing:-0}" -gt 0 ]; then fail "management ping $2: $missing unanswered beside $got replies ($log)"
+    else pass "management ping $2: $got replies, none missing"; fi
+}
+num() { case "$1" in ''|*[!0-9]*) echo -1 ;; *) echo "$1" ;; esac; }
+# feed_ready <bridge> <if> — the bridge is a tap for this clone's NIC; sets F_TAP
+feed_ready() {
+    local age taps
+    case " $G_CAP " in *" $2 "*) ;; *) fail "feed $1: $2 is not one of the clone's CAPTURE_IFS ($G_CAP)"; return 1 ;; esac
+    check_bridge "$1" "feed $1" || return 1
+    age=$(pve cat "/sys/class/net/$1/bridge/ageing_time" 2>/dev/null) || age="?"
+    [ "$age" = "0" ] || { fail "feed $1: ageing time is $age, not 0 — the bridge learns and would stop flooding; r770-proxmox-prep.sh capture-bridge makes one that does not"; return 1; }
+    taps=$(pve ls "/sys/class/net/$1/brif" 2>/dev/null | grep -E "^tap${VMID}i[0-9]+\$" || true)
+    [ "$(printf '%s\n' "$taps" | grep -c .)" -eq 1 ] || { fail "feed $1: expected exactly one tap of VM $VMID on it, found '$(printf '%s' "$taps" | tr '\n' ' ')'"; return 1; }
+    F_TAP=$taps
+    pass "feed $1: host-only, ageing time 0, and $F_TAP of VM $VMID is on it"
+}
+# feed_send <bridge> <if> <tap> <cidr> — send, then judge what the guest NIC counted
+feed_send() {
+    local rx0 rx1 td0 td1 out sent got lost
+    if [ "$DRY" = "1" ]; then note "DRY-RUN: on $PVE: python3 - $1 $4 $CAP_COUNT $CAP_PPS < harness/lib/marker-send.py; then $2's rx_packets must rise by all but 0.5 %"; return 0; fi
+    rx0=$(num "$(guest cat "/sys/class/net/$2/statistics/rx_packets" 2>/dev/null)"); td0=$(num "$(pve cat "/sys/class/net/$3/statistics/tx_dropped" 2>/dev/null)")
+    out=$(pve python3 - "$1" "$4" "$CAP_COUNT" "$CAP_PPS" < "$SENDER" 2>&1) || { fail "feed $1: the sender failed on $PVE: $(printf '%s' "$out" | tail -1)"; return 0; }
+    sent=$(num "$(printf '%s\n' "$out" | sed -n 's/^sent \([0-9][0-9]*\)$/\1/p' | tail -1)")
+    [ "$sent" -gt 0 ] || { fail "feed $1: the sender did not say how many packets it sent: $(printf '%s' "$out" | tail -1)"; return 0; }
+    sleep 2
+    rx1=$(num "$(guest cat "/sys/class/net/$2/statistics/rx_packets" 2>/dev/null)"); td1=$(num "$(pve cat "/sys/class/net/$3/statistics/tx_dropped" 2>/dev/null)")
+    if [ "$rx0" -lt 0 ] || [ "$rx1" -lt 0 ]; then fail "feed $1: could not read $2's rx_packets in the guest — delivery is not proven"; return 0; fi
+    got=$((rx1 - rx0)); lost=$((sent - got)); [ "$lost" -ge 0 ] || lost=0
+    out="$got of $sent packets in $4 arrived on $2 (tap $3 dropped $([ "$td0" -ge 0 ] && [ "$td1" -ge 0 ] && echo $((td1 - td0)) || echo '?'))"
+    if [ $((lost * 200)) -lt "$sent" ]; then pass "feed $1: $out"; else fail "feed $1: $out — $lost lost is 0.5 % or more"; fi
+}
+# markers_wait <validate> <since> <limit> "<cidr> ..." — until Malcolm shows every range, or the limit
+markers_wait() {
+    local waited=0 rc out
+    if [ "$DRY" = "1" ]; then note "DRY-RUN: in the guest, every 60s for up to ${3}s: sudo $1 --area capture --capture-marker '$4' --marker-since $2"; return 0; fi
+    while :; do
+        rc=0; out=$(guest sudo env "KIT_EVIDENCE_DIR=$GUEST_EVIDENCE" "$1" --area capture --capture-marker "'$4'" --marker-since "$2" --out "$CAPTURE_OUT" --non-interactive 2>&1) || rc=$?
+        case "$rc" in 0|2) printf '%s\n' "$out" | grep -E '^(PASS|WARN|FAIL|SKIP) ' || true
+                           pass "Malcolm shows $4 in Arkime's sessions and in Zeek's (after ${waited}s)"; return 0 ;; esac
+        if [ "$waited" -ge "$3" ]; then
+            printf '%s\n' "$out" | grep -E '^(PASS|WARN|FAIL|SKIP) ' || true
+            fail "Malcolm does not show $4 after ${waited}s (r770-validate.sh --area capture exit $rc) — its rows are above"; return 0
+        fi
+        sleep 60; waited=$((waited + 60))
+    done
+}
+cmd_capture() {
+    local f br ifn n1 n2 validate capports out rc since limit rot all1="" all2="" ok=1 waited
+    local -a ready=()
+    banner "capture — the capture ports of VM $VMID, proven from outside"
+    [ "${#CAPTURE_FEEDS[@]}" -gt 0 ] || die "capture needs --capture-feed BR:IF:CIDR[:CIDR2], once per capture NIC"
+    [ -r "$SENDER" ] || die "the sender is not beside this script: $SENDER"
+    owned
+    guest_init
+    if [ "$PLANNED" = "1" ]; then
+        note "DRY-RUN: refusal test, management baseline and ping, then per feed (${CAPTURE_FEEDS[*]}): bridge check, $CAP_COUNT marked packets at $CAP_PPS/s, the guest NIC's counter, the ranges in Malcolm; with a CIDR2, a reboot and a second send"
+        footer "capture"
+    fi
+    guest_conf
+    validate="/srv/bundles/$(basename "$G_BUNDLE")/kit/scripts/r770-validate.sh"
+    capports="/srv/bundles/$(basename "$G_BUNDLE")/kit/scripts/r770-capture-ports.sh"
+
+    # (1) the management port, offered as a capture port: refused, and under --dry-run so nothing could be written either way
+    rc=0; out=$(guest sudo "$capports" apply --capture-ifs "$G_MIF" --dry-run --yes --non-interactive 2>&1) || rc=$?
+    if [ "$rc" = "1" ] && printf '%s' "$out" | grep -qE 'carries an address|holds the default route|has a master'; then
+        if guest sudo test -e "/etc/systemd/network/05-capture-$G_MIF.network"; then fail "refusal: the capture step refused $G_MIF, yet /etc/systemd/network/05-capture-$G_MIF.network exists"
+        else pass "refusal: the capture step refuses the management port $G_MIF ($(printf '%s' "$out" | grep -oE 'carries an address|holds the default route|has a master' | head -1)), and nothing was written"; fi
+    else fail "refusal: the capture step did not refuse the management port $G_MIF (exit $rc) — $(printf '%s' "$out" | tail -1)"; fi
+
+    # (2) the management path
+    mgmt_same "$G_MIF" "after the install"
+    ping_start capture
+
+    # (3) every feed's bridge, before anything is sent
+    for f in "${CAPTURE_FEEDS[@]}"; do
+        IFS=: read -r br ifn n1 n2 <<< "$f"
+        if feed_ready "$br" "$ifn"; then ready+=("$br:$ifn:$F_TAP:$n1:$n2"); all1="$all1${all1:+ }$n1"; [ -z "$n2" ] || all2="$all2${all2:+ }$n2"; else ok=0; fi
+    done
+    if [ "$ok" = "0" ]; then ping_judge capture "during capture"; note "nothing was sent"; footer "capture"; fi
+
+    # (4) and (5): send, count, then find the ranges in Malcolm
+    limit=$CAP_WAIT
+    if [ -z "$limit" ]; then
+        rot=$(num "$(guest sudo sed -n 's/^PCAP_ROTATE_MINUTES=//p' /opt/malcolm/malcolm/config/pcap-capture.env 2>/dev/null | tail -1)")
+        [ "$rot" -gt 0 ] || rot=10
+        limit=$((rot * 60 + 180))
+    fi
+    since=$(num "$(guest date +%s 2>/dev/null)"); [ "$since" -gt 0 ] || since=$(date +%s)
+    for f in "${ready[@]}"; do IFS=: read -r br ifn F_TAP n1 n2 <<< "$f"; feed_send "$br" "$ifn" "$F_TAP" "$n1"; done
+    markers_wait "$validate" "$since" "$limit" "$all1"
+    ping_judge capture "during capture"
+
+    # (6) the reboot: everything back, capturing again, nobody touching the guest
+    if [ -n "$all2" ]; then
+        if [ "$DRY" = "1" ]; then note "DRY-RUN: reboot the guest, wait up to ${REBOOT_WAIT}s for ssh, then prove the ports, GNS3, the management path and a second send ($all2)"
+        else
+            guest sudo systemctl reboot >/dev/null 2>&1 || true
+            sleep 20; waited=20
+            until guest true 2>/dev/null; do
+                [ "$waited" -lt "$REBOOT_WAIT" ] || break
+                sleep 10; waited=$((waited + 10))
+            done
+            if ! guest true 2>/dev/null; then fail "reboot: the guest does not answer ssh ${waited}s after the reboot"
+            else
+                pass "reboot: the guest answers ssh again after ${waited}s"
+                ping_start reboot
+                mgmt_same "$G_MIF" "after the reboot"
+                rc=0; guest sudo env "KIT_EVIDENCE_DIR=$GUEST_EVIDENCE" "$validate" --area network --mgmt-if "$G_MIF" --capture-ifs "'$G_CAP'" --lab-bridge "$G_BR" --out "$CAPTURE_OUT" --non-interactive || rc=$?
+                case "$rc" in 0) pass "reboot: capture ports, lab bridge and mirror feed are as prepared (r770-validate.sh --area network)" ;;
+                              2) warn "reboot: r770-validate.sh --area network has warnings — read its rows above" ;;
+                              *) fail "reboot: r770-validate.sh --area network has a FAIL (exit $rc) — its rows are above" ;; esac
+                if [ "$(guest systemctl is-active gns3 2>/dev/null)" = "active" ]; then pass "reboot: gns3 is active with nobody starting it"; else fail "reboot: gns3 is not active after the reboot"; fi
+                since=$(num "$(guest date +%s 2>/dev/null)"); [ "$since" -gt 0 ] || since=$(date +%s)
+                for f in "${ready[@]}"; do IFS=: read -r br ifn F_TAP n1 n2 <<< "$f"; [ -z "$n2" ] || feed_send "$br" "$ifn" "$F_TAP" "$n2"; done
+                markers_wait "$validate" "$since" "$((limit + 600))" "$all2"    # Malcolm's own start is inside this wait
+                ping_judge reboot "after the reboot"
+            fi
+        fi
+    fi
+    note "not read: the capture sockets' own drop counters inside Malcolm's containers"
+    collect capture "$CAPTURE_OUT"
+    collect capture-logs "$GUEST_EVIDENCE"
+    footer "capture"
 }
 
 # ── teardown ────────────────────────────────────────────────────────────────
@@ -923,6 +1143,9 @@ cmd_all() {
         note "deploy failed after the installer started — verify runs on the partial install"
         phase verify || true
     else skip "phase verify: deploy did not finish"; fi
+    if [ "${#CAPTURE_FEEDS[@]}" -gt 0 ]; then
+        if [ "$rc" != "1" ]; then phase capture || true; else skip "phase capture: deploy did not finish"; fi
+    fi
     all_teardown
     footer "all"
 }
@@ -957,6 +1180,12 @@ while [ $# -gt 0 ]; do
         --abort-silent)   ABORT_SILENT="${2:-}"; [ -n "$ABORT_SILENT" ] || ABORT_SILENT=0; shift ;;
         --installer-env)  INSTALLER_ENV_ARGS+=("${2:-}"); shift ;;
         --pool-limit)     POOL_LIMIT="${2:-}"; [ -n "$POOL_LIMIT" ] || POOL_LIMIT=0; shift ;;
+        --capture-feed)   CAPTURE_FEEDS+=("${2:-}"); shift ;;
+        --capture-count)  CAP_COUNT="${2:-}"; [ -n "$CAP_COUNT" ] || CAP_COUNT=0; shift ;;
+        --capture-pps)    CAP_PPS="${2:-}"; [ -n "$CAP_PPS" ] || CAP_PPS=0; shift ;;
+        --capture-wait)   CAP_WAIT="${2:-}"; [ -n "$CAP_WAIT" ] || CAP_WAIT=x; shift ;;
+        --reboot-wait)    REBOOT_WAIT="${2:-}"; [ -n "$REBOOT_WAIT" ] || REBOOT_WAIT=x; shift ;;
+        --mgmt-ping)      MGMT_PING=1 ;;
         --storage-scale)  STORAGE_SCALE="${2:-}"; [ -n "$STORAGE_SCALE" ] || STORAGE_SCALE=0; shift ;;
         -*)               common_flag "$1" || die "unknown option: $1 (try --help)" ;;
         *)                die "unexpected argument: $1 (try --help)" ;;
@@ -991,9 +1220,17 @@ valid --mem-floor "$MEM_FLOOR" '^[1-9][0-9]{0,6}$'
 valid --abort-silent "$ABORT_SILENT" '^[1-9][0-9]{0,2}$'
 valid --storage-scale "$STORAGE_SCALE" '^[1-9][0-9]?$'
 valid --pool-limit "$POOL_LIMIT" '^[1-9][0-9]?$'
+valid --capture-count "$CAP_COUNT" '^[1-9][0-9]{0,7}$'
+valid --capture-pps "$CAP_PPS" '^[1-9][0-9]{0,5}$'
+valid --capture-wait "$CAP_WAIT" '^[0-9]{1,5}$'
+valid --reboot-wait "$REBOOT_WAIT" '^[0-9]{1,5}$'
+for f in "${CAPTURE_FEEDS[@]}"; do
+    [[ $f =~ ^[A-Za-z][A-Za-z0-9_.-]{0,14}:[A-Za-z][A-Za-z0-9_.-]{0,14}:([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}(:([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2})?$ ]] \
+        || die "--capture-feed '$f' is not acceptable (BRIDGE:IF:CIDR, or BRIDGE:IF:CIDR:CIDR2 for the reboot proof)"
+done
 installer_env_check
 [ -n "$TEMPLATE" ] && [ "$TEMPLATE" = "$VMID" ] && die "--vmid and --template-vmid are the same — the template is never a clone target"
-case "$SUB" in provision|storage|deploy|verify|teardown|all) ;; *) die "unknown subcommand: $SUB (try --help)" ;; esac
+case "$SUB" in provision|storage|deploy|verify|capture|teardown|all) ;; *) die "unknown subcommand: $SUB (try --help)" ;; esac
 # deploy ends every memory sample with timeout(1). Without it each sample
 # would fail to start and read as unanswered, and --abort-silent would abort
 # a healthy install — so deploy (and all, before it clones) refuses here.
@@ -1015,7 +1252,9 @@ case "$SUB" in provision|all)
         [ -n "$GUEST_GW" ] || [ -z "$GUEST_IP" ] || in_cidr "$GUEST_IP" "$NAMESERVER" \
             || die "--nameserver $NAMESERVER is not on --guest-ip $GUEST_IP and there is no --guest-gw: the clone could never reach it (give the bridge's host address, or loopback)" ;;
     esac ;; esac
-case "$SUB" in provision|storage|deploy|verify|all) need_arg --guest-ip "$GUEST_IP"; need_arg --guest-user "$GUEST_USER" ;; esac
+[ "${#CAPTURE_FEEDS[@]}" -eq 0 ] || case "$SUB" in capture|all) ;; *) die "--capture-feed is for capture (and all), not $SUB" ;; esac
+[ "$MGMT_PING" = "0" ] || case "$SUB" in deploy|all) ;; *) die "--mgmt-ping is for deploy (and all), not $SUB: capture always pings" ;; esac
+case "$SUB" in provision|storage|deploy|verify|capture|all) need_arg --guest-ip "$GUEST_IP"; need_arg --guest-user "$GUEST_USER" ;; esac
 case "$SUB" in storage) need_arg --bundle "$BUNDLE" ;; esac
 [ -z "$POOL_LIMIT" ] || case "$SUB" in provision|deploy|all) ;; *) die "--pool-limit is for provision, deploy and all, not $SUB" ;; esac
 [ -z "$STORAGE_SCALE" ] || case "$SUB" in storage|all) ;; *) die "--storage-scale is for storage (and all), not $SUB" ;; esac

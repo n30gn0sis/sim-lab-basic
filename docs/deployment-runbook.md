@@ -1056,8 +1056,22 @@ firewall rule on the bridge) is a later hardening step.
     --media-size <GB> --bundle <bundle-dir> --install-conf <file> \
     --media-mnt <guest-mount-point>        # reads the hypervisor, changes nothing
 # then the same line with --yes instead of --dry-run, or one phase at a time:
-#   provision → [storage] → deploy → verify → teardown
+#   provision → [storage] → deploy → verify → [capture] → teardown
 ```
+
+- `capture` runs after `verify` when `--capture-feed BRIDGE:IF:CIDR[:CIDR2]`
+  is given, once per capture NIC. It proves the capture ports from outside
+  the guest. The management port, offered to the capture step under
+  `--dry-run`, must be refused. The management path must read as `deploy`
+  recorded it before the installer ran, and answer every ping from the
+  Proxmox host. `harness/lib/marker-send.py`, piped to `python3` on the
+  Proxmox host, puts a counted set of marked packets onto each capture
+  bridge; the guest NIC's receive counter must show all but 0.5 % of them,
+  and the clone's `r770-validate.sh --capture-marker` must find each range in
+  Malcolm, waiting the PCAP rotation period plus 180 s. With a `CIDR2` the
+  guest is rebooted and proven again, untouched: ports, `gns3`, the
+  management path, a second send. `--mgmt-ping` makes `deploy` ping the
+  guest for as long as the installer runs. Not yet run on a Proxmox host.
 
 - `provision` shows the clone gate (current · proposed · rollback). It writes
   a run marker to `r770-evidence/` **before** it clones. `qm clone` itself
