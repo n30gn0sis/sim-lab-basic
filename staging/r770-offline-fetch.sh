@@ -562,7 +562,6 @@ PKGS=(
     openvswitch-switch
     # host services
     nginx dnsmasq chrony auditd ufw lvm2 xfsprogs easy-rsa restic
-    prometheus-node-exporter
     # storage / hw
     smartmontools nvme-cli ipmitool edac-utils lm-sensors
     # networking / capture / perf

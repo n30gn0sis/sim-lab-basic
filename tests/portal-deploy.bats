@@ -27,7 +27,7 @@ esac
 exit 0'
     stub openssl 'case "$1" in
   verify) echo "lab.crt: OK" ;;
-  x509) case "$*" in *subjectAltName*) echo "X509v3 Subject Alternative Name:"; echo "    DNS:portal.lab, DNS:malcolm.lab, DNS:gns3.lab, DNS:monitoring.lab, DNS:docs.lab";; *enddate*) echo "notAfter=fixture";; esac ;;
+  x509) case "$*" in *subjectAltName*) echo "X509v3 Subject Alternative Name:"; echo "    DNS:portal.lab, DNS:malcolm.lab, DNS:gns3.lab, DNS:docs.lab";; *enddate*) echo "notAfter=fixture";; esac ;;
 esac
 exit 0'
     stub_log chgrp; stub_log systemctl; stub_log nginx
