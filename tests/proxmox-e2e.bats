@@ -46,6 +46,15 @@ if [ "$tgt" = r770-e2e-pve ]; then
         "bash -s -- "*)               cat > /dev/null; br=${cmd##* }
                                       line=$(grep "^$br:" "$S/bridges") || { echo NOBRIDGE; exit 0; }
                                       printf "%s" "${line#*:}" | tr " " "\n"; exit 0 ;;
+        "cat /sys/class/net/"*"/bridge/ageing_time") echo "${AGEING:-0}" ;;
+        "ls /sys/class/net/"*"/brif") case "$cmd" in *vmbr8/brif) echo tap9771i1; [ "${TWO_TAPS:-0}" = 1 ] && echo tap9771i6 ;; *vmbr7/brif) echo tap9771i6 ;; esac; exit 0 ;;
+        "cat /sys/class/net/tap"*"/statistics/tx_dropped") echo "${TAP_DROP:-0}" ;;
+        "python3 - "*)                cat > "$S/sender.py"; [ "${SEND_RC:-0}" = 0 ] || { echo "PermissionError" >&2; exit "$SEND_RC"; }
+                                      set -- $cmd; echo "sent ${SENT:-$5}" ;;
+        "ping "*)                     echo "64 bytes from ${cmd##* }: icmp_seq=1 ttl=64 time=0.2 ms"
+                                      [ "${PING_MISS:-0}" = 1 ] && echo "no answer yet for icmp_seq=2"
+                                      [ "${PING_DEAD:-0}" = 1 ] && exit 1
+                                      echo "64 bytes from ${cmd##* }: icmp_seq=3 ttl=64 time=0.2 ms" ;;
         "qm clone "*)                 prev=""; desc=""; for a in "$@"; do [ "$prev" = --description ] && desc=$a; prev=$a; done
                                       grep -E "^(memory|net[0-9]+|ide2):" "$S/template.conf" > "$S/vm.conf"
                                       printf "name: r770-e2e-9771\ndescription: %s\n" "$desc" >> "$S/vm.conf"
@@ -114,6 +123,20 @@ case "$cmd" in
                                                   n=0; while [ ! -e "$S/release" ]; do n=$((n + 1)); [ "$n" -lt 3000000 ] || { touch "$S/installer-outlived"; exit 97; }; done
                                               fi
                                               exit "${RUN_RC:-0}" ;;
+    *"r770-capture-ports.sh apply --capture-ifs "*) echo "FAIL  ens18 carries an address — a capture port never has one"; exit "${REFUSE_RC:-1}" ;;
+    "sudo test -e /etc/systemd/network/05-capture-"*) exit "${CAPFILE_RC:-1}" ;;
+    "ip -o -4 addr show dev "*)               n=$(( $(cat "$S/snaps" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$S/snaps"
+                                              echo "ens18 192.0.2.10/24"; echo up; echo "0f0f  /etc/netplan/50-cloud-init.yaml"
+                                              [ "$n" -ge "${SNAP_DRIFT_AT:-99}" ] && echo "default via 192.0.2.254 dev ens18"; exit 0 ;;
+    "cat /sys/class/net/"*"/statistics/rx_packets") n=$(cat "$S/rx" 2>/dev/null || echo 1000); echo "$n"; echo $((n + ${RX_STEP:-30000})) > "$S/rx" ;;
+    "sudo sed -n s/^PCAP_ROTATE_MINUTES=//p "*) echo "${ROTATE:-10}" ;;
+    "date +%s")                               echo 1700000000 ;;
+    "sudo systemctl reboot")                  touch "$S/rebooted"; exit 255 ;;
+    "systemctl is-active gns3")               echo "${GNS3_STATE:-active}" ;;
+    *"r770-validate.sh --area capture "*)     n=$(( $(cat "$S/lookups" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$S/lookups"
+                                              if [ "$n" -lt "${FOUND_AT:-1}" ]; then echo "FAIL  capture/marker x arkime: 0 session(s)"; exit 1; fi
+                                              echo "PASS  capture/marker x arkime: 9 session(s)"; exit 0 ;;
+    *"r770-validate.sh --area network --mgmt-if "*) exit "${NETWORK_RC:-0}" ;;
     *"r770-validate.sh --help")               echo "--mgmt-if IF"; [ "${OLD_VALIDATE:-0}" = 1 ] || echo "--mgmt-peer IP" ;;
     *"r770-validate.sh "*)                    exit "${VALIDATE_RC:-0}" ;;
     "sudo find /var/tmp/r770-e2e-verify -name *.md") [ "${NO_REPORT:-0}" = 1 ] || echo /var/tmp/r770-e2e-evidence/verify/validation-x.md ;;
@@ -1281,4 +1304,147 @@ INST='/mnt/r770-media/bundle-fixture/kit/scripts/r770-install.sh'
     [[ "$output" == *"cannot read template 9000"*"storage stage"* ]]
     run changed; [ "$status" -ne 0 ]
     [ ! -e "$MARKER" ]
+}
+
+# ── capture: the capture ports, proven from outside (map #72) ───────────────
+cap_vm() {  # a deployed clone with its baseline, two capture NICs, each on a bridge of its own
+    own_vm
+    printf 'vmbr9:\nvmbr8:\nvmbr7:\nvmbr0:eno1\n' > "$S/bridges"
+    printf 'CAPTURE_IFS="lab_mirror0 ens19 ens27"\nLAB_BRIDGE=br-lab\nMGMT_IF=ens18\nMGMT_CIDR=192.0.2.0/24\nBUNDLE=/mnt/r770-media/bundle-fixture\n' > "$S/install.conf"
+    printf 'ens18 192.0.2.10/24\nup\n0f0f  /etc/netplan/50-cloud-init.yaml\n' > "$KIT_EVIDENCE_DIR/r770-proxmox-e2e-pve-9771-mgmt-baseline.txt"
+    F1=(--capture-feed vmbr8:ens19:198.51.100.0/24)
+    F2=(--capture-feed vmbr8:ens19:198.51.100.0/24:192.0.2.0/25 --capture-feed vmbr7:ens27:203.0.113.0/24:192.0.2.128/25)
+}
+
+@test "capture needs a feed, and refuses a malformed one or a feed given to another phase, before any ssh" {
+    own_vm
+    run e2e capture "${GU[@]}"
+    [ "$status" -eq 1 ]; [[ "$output" == *"--capture-feed BR:IF:CIDR"* ]]
+    run e2e capture "${GU[@]}" --capture-feed 'vmbr8:ens19;id:198.51.100.0/24'
+    [ "$status" -eq 1 ]; [[ "$output" == *"--capture-feed"*"not acceptable"* ]]
+    run e2e verify "${GU[@]}" --capture-feed vmbr8:ens19:198.51.100.0/24
+    [ "$status" -eq 1 ]; [[ "$output" == *"--capture-feed is for capture"* ]]
+    [ ! -s "$STUB_LOG" ]
+}
+
+@test "capture, clean: the management port is refused, the path is unchanged and answers, the packets arrive and Malcolm shows them" {
+    cap_vm
+    RX_STEP=60000 run e2e capture "${GU[@]}" "${F1[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    grep -qF "r770-capture-ports.sh apply --capture-ifs ens18 --dry-run --yes --non-interactive" "$STUB_LOG"
+    [[ "$output" == *"PASS  refusal: the capture step refuses the management port ens18 (carries an address), and nothing was written"* ]]
+    [[ "$output" == *"PASS  management path after the install: address, link, routes and netplan are as before the install"* ]]
+    [[ "$output" == *"PASS  feed vmbr8: host-only, ageing time 0, and tap9771i1 of VM 9771 is on it"* ]]
+    grep -q "r770-e2e-pve python3 - vmbr8 198.51.100.0/24 60000 1000" "$STUB_LOG"
+    cmp "$S/sender.py" "$BATS_TEST_DIRNAME/../harness/lib/marker-send.py"       # the sender travels over ssh; nothing is installed
+    [[ "$output" == *"PASS  feed vmbr8: 60000 of 60000 packets in 198.51.100.0/24 arrived on ens19 (tap tap9771i1 dropped 0)"* ]]
+    grep -qF -- "--area capture --capture-marker '198.51.100.0/24' --marker-since 1700000000" "$STUB_LOG"
+    [[ "$output" == *"PASS  Malcolm shows 198.51.100.0/24 in Arkime's sessions and in Zeek's (after 0s)"* ]]
+    [[ "$output" == *"PASS  management ping during capture: 2 replies, none missing"* ]]
+    [ ! -e "$S/rebooted" ]                                                   # no CIDR2: no reboot
+    ! changed
+}
+
+@test "capture counts what the guest NIC received: under 0.5 % lost passes, 0.5 % or more FAILs" {
+    cap_vm
+    RX_STEP=59800 run e2e capture "${GU[@]}" "${F1[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" == *"PASS  feed vmbr8: 59800 of 60000 packets"* ]]
+    rm -f "$S/rx"
+    RX_STEP=59700 TAP_DROP=7 run e2e capture "${GU[@]}" "${F1[@]}"
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  feed vmbr8: 59700 of 60000 packets"*"300 lost is 0.5 % or more"* ]]
+}
+
+@test "capture FAILs when the management port is not refused, when the path drifted, and when a ping went unanswered" {
+    cap_vm
+    REFUSE_RC=0 RX_STEP=60000 run e2e capture "${GU[@]}" "${F1[@]}"
+    [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  refusal: the capture step did not refuse the management port ens18 (exit 0)"* ]]
+    rm -f "$S/rx" "$S/snaps"
+    SNAP_DRIFT_AT=1 RX_STEP=60000 run e2e capture "${GU[@]}" "${F1[@]}"
+    [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  management path after the install: differs from the baseline"* ]]
+    rm -f "$S/rx" "$S/snaps"
+    PING_MISS=1 RX_STEP=60000 run e2e capture "${GU[@]}" "${F1[@]}"
+    echo "$output"; [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  management ping during capture: 1 unanswered beside 2 replies"* ]]
+    rm -f "$S/rx" "$S/snaps" "$KIT_EVIDENCE_DIR/r770-proxmox-e2e-pve-9771-mgmt-baseline.txt"
+    RX_STEP=60000 run e2e capture "${GU[@]}" "${F1[@]}"
+    [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  management path after the install: no baseline to compare with"* ]]
+}
+
+@test "capture sends nothing onto a bridge that is not a tap for this clone" {
+    cap_vm
+    AGEING=30000 run e2e capture "${GU[@]}" "${F1[@]}"
+    [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  feed vmbr8: ageing time is 30000, not 0"* ]]; [[ "$output" == *"nothing was sent"* ]]
+    TWO_TAPS=1 run e2e capture "${GU[@]}" "${F1[@]}"
+    [ "$status" -eq 1 ]; [[ "$output" == *"expected exactly one tap of VM 9771"* ]]
+    run e2e capture "${GU[@]}" --capture-feed vmbr0:ens19:198.51.100.0/24
+    [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  feed vmbr0: bridge vmbr0 has physical port(s) eno1"* ]]
+    run e2e capture "${GU[@]}" --capture-feed vmbr8:ens99:198.51.100.0/24
+    [ "$status" -eq 1 ]; [[ "$output" == *"ens99 is not one of the clone's CAPTURE_IFS"* ]]
+    ! grep -q "python3 - " "$STUB_LOG"
+}
+
+@test "capture waits for Malcolm the PCAP rotation plus 180s, in 60s steps, and FAILs at the limit" {
+    cap_vm
+    FOUND_AT=3 RX_STEP=60000 run e2e capture "${GU[@]}" "${F1[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" == *"(after 120s)"* ]]
+    rm -f "$S/rx" "$S/lookups"
+    FOUND_AT=99 ROTATE=2 RX_STEP=60000 run e2e capture "${GU[@]}" "${F1[@]}"
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  Malcolm does not show 198.51.100.0/24 after 300s"* ]]
+    rm -f "$S/rx" "$S/lookups"
+    FOUND_AT=99 RX_STEP=60000 run e2e capture "${GU[@]}" "${F1[@]}" --capture-wait 60
+    [ "$status" -eq 1 ]; [[ "$output" == *"after 60s"* ]]
+}
+
+@test "capture with a CIDR2 reboots the guest and proves it again untouched: ports, gns3, management, a second send" {
+    cap_vm
+    RX_STEP=60000 run e2e capture "${GU[@]}" "${F2[@]}"
+    echo "$output"; [ "$status" -eq 0 ]
+    [ -e "$S/rebooted" ]
+    [[ "$output" == *"PASS  reboot: the guest answers ssh again after 20s"* ]]
+    [[ "$output" == *"PASS  management path after the reboot:"* ]]
+    [[ "$output" == *"PASS  reboot: capture ports, lab bridge and mirror feed are as prepared"* ]]
+    [[ "$output" == *"PASS  reboot: gns3 is active with nobody starting it"* ]]
+    grep -q "python3 - vmbr8 192.0.2.0/25 60000 1000" "$STUB_LOG"; grep -q "python3 - vmbr7 192.0.2.128/25 60000 1000" "$STUB_LOG"
+    grep -qF -- "--capture-marker '198.51.100.0/24 203.0.113.0/24'" "$STUB_LOG"
+    grep -qF -- "--capture-marker '192.0.2.0/25 192.0.2.128/25'" "$STUB_LOG"
+    [[ "$output" == *"PASS  management ping after the reboot: 2 replies, none missing"* ]]
+    # the first sends come before the reboot, the second after it
+    [ "$(grep -n 'python3 - vmbr8 198.51.100.0/24' "$STUB_LOG" | cut -d: -f1)" -lt "$(grep -n 'sudo systemctl reboot' "$STUB_LOG" | cut -d: -f1)" ]
+    [ "$(grep -n 'python3 - vmbr8 192.0.2.0/25' "$STUB_LOG" | cut -d: -f1)" -gt "$(grep -n 'sudo systemctl reboot' "$STUB_LOG" | cut -d: -f1)" ]
+}
+
+@test "after the reboot: a guest that never answers, gns3 down, or ports not as prepared are each a FAIL" {
+    cap_vm
+    GNS3_STATE=inactive NETWORK_RC=1 RX_STEP=60000 run e2e capture "${GU[@]}" "${F2[@]}"
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  reboot: gns3 is not active after the reboot"* ]]
+    [[ "$output" == *"FAIL  reboot: r770-validate.sh --area network has a FAIL"* ]]
+}
+
+@test "deploy records the management baseline before the installer, and --mgmt-ping judges the ping across it" {
+    own_vm
+    run e2e deploy "${DP[@]}" --mgmt-ping
+    echo "$output"; [ "$status" -eq 0 ]
+    f="$KIT_EVIDENCE_DIR/r770-proxmox-e2e-pve-9771-mgmt-baseline.txt"
+    head -1 "$f" | grep -qx 'ens18 192.0.2.10/24'
+    [ "$(grep -n 'ip -o -4 addr show dev ens18' "$STUB_LOG" | head -1 | cut -d: -f1)" -lt "$(grep -n 'r770-install.sh run --yes' "$STUB_LOG" | head -1 | cut -d: -f1)" ]
+    [[ "$output" == *"PASS  management ping while the installer ran: 2 replies, none missing"* ]]
+    rm -f "$S/fs"; PING_MISS=1 run e2e deploy "${DP[@]}" --mgmt-ping
+    [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  management ping while the installer ran: 1 unanswered"* ]]
+    run e2e deploy "${DP[@]}"
+    ! [[ "$output" == *"management ping"* ]]
+}
+
+@test "all runs capture after verify exactly when a feed is given, and still tears down" {
+    printf 'vmbr9:\nvmbr8:\nvmbr0:eno1\n' > "$S/bridges"
+    printf 'CAPTURE_IFS="lab_mirror0 ens19"\nLAB_BRIDGE=br-lab\nMGMT_IF=ens18\nMGMT_CIDR=192.0.2.0/24\nBUNDLE=\nMEDIA=\nDEVICE=\n' > "$CONF"
+    RX_STEP=60000 run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media --yes --capture-feed vmbr8:ens19:198.51.100.0/24
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" == *"PASS  phase verify"*"PASS  phase capture"*"PASS  phase teardown"* ]]
+    [ ! -f "$S/vm.conf" ]
+    run e2e all "${PV[@]}" --bundle "$BUNDLE" --install-conf "$CONF" --media-mnt /mnt/r770-media --yes
+    [ "$status" -eq 0 ]; ! [[ "$output" == *"phase capture"* ]]
 }

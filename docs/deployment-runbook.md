@@ -913,6 +913,22 @@ root disk. A template has one layout for its whole life: to change it, remove
 the template (`qm destroy <T> --purge 1`, with no clone of it still wanted)
 and build it again.
 
+For rehearsing capture on its own ports, give each capture stand-in a bridge
+of its own before building the template:
+
+```bash
+./harness/r770-proxmox-prep.sh capture-bridge --dry-run --node <node> --bridge <capture-bridge-1>
+./harness/r770-proxmox-prep.sh capture-bridge --dry-run --node <node> --bridge <capture-bridge-2>
+# then each without --dry-run, and the template with:
+#   --capture-bridge <capture-bridge-1> --capture-bridge2 <capture-bridge-2>
+```
+
+A capture bridge has no physical port and no address on the host, and its
+ageing time is 0: it learns nothing, so every frame put onto it reaches the
+guest's NIC, as a tap would deliver it. `--capture-bridge2` adds the second
+capture NIC as `net6`, the first NIC Proxmox places on the guest's second PCI
+bus. Not yet run on a Proxmox host.
+
 - [ ] A **template VM** (`template: 1`) of Ubuntu 24.04 with a cloud-init
       drive. It must already carry what the import preflight demands of the
       R770: `/var/lib/docker`, `/data/pcap`, `/data/index`, `/data/staging`,
@@ -1040,8 +1056,22 @@ firewall rule on the bridge) is a later hardening step.
     --media-size <GB> --bundle <bundle-dir> --install-conf <file> \
     --media-mnt <guest-mount-point>        # reads the hypervisor, changes nothing
 # then the same line with --yes instead of --dry-run, or one phase at a time:
-#   provision → [storage] → deploy → verify → teardown
+#   provision → [storage] → deploy → verify → [capture] → teardown
 ```
+
+- `capture` runs after `verify` when `--capture-feed BRIDGE:IF:CIDR[:CIDR2]`
+  is given, once per capture NIC. It proves the capture ports from outside
+  the guest. The management port, offered to the capture step under
+  `--dry-run`, must be refused. The management path must read as `deploy`
+  recorded it before the installer ran, and answer every ping from the
+  Proxmox host. `harness/lib/marker-send.py`, piped to `python3` on the
+  Proxmox host, puts a counted set of marked packets onto each capture
+  bridge; the guest NIC's receive counter must show all but 0.5 % of them,
+  and the clone's `r770-validate.sh --capture-marker` must find each range in
+  Malcolm, waiting the PCAP rotation period plus 180 s. With a `CIDR2` the
+  guest is rebooted and proven again, untouched: ports, `gns3`, the
+  management path, a second send. `--mgmt-ping` makes `deploy` ping the
+  guest for as long as the installer runs. Not yet run on a Proxmox host.
 
 - `provision` shows the clone gate (current · proposed · rollback). It writes
   a run marker to `r770-evidence/` **before** it clones. `qm clone` itself

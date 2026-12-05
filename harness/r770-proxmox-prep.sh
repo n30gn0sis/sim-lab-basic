@@ -7,10 +7,12 @@
 # rehearsal (spec 2026-12-01, D9 as amended 2026-12-03). Never on the R770.
 #
 #   r770-proxmox-prep.sh bridge   --node N --bridge B --bridge-cidr CIDR     (GATED)
+#   r770-proxmox-prep.sh capture-bridge --node N --bridge CB                 (GATED)
 #   r770-proxmox-prep.sh key      --node N --pubkey FILE --sshkeys PATH      (GATED)
 #   r770-proxmox-prep.sh template --node N --template-vmid T --storage S
 #                        --snippet-storage SS --image FILE --root-size GB
 #                        --data-size GB --bridge B [--capture-bridge CB]
+#                        [--capture-bridge2 CB2]
 #                        [--memory MIB] [--cores N] [--name NAME]            (GATED)
 #   r770-proxmox-prep.sh all      every flag above: bridge, key, then template
 #   r770-proxmox-prep.sh staging-vm --node N --vmid V --storage S --bridge B
@@ -56,6 +58,21 @@
 #                        template is built with one layout and never changed
 #   --capture-bridge CB  net1, the capture stand-in's bridge (default: B, as
 #                        in the 2026-11-12 rehearsal); must be host-only too
+#   --capture-bridge2 CB2
+#                        template: a second capture stand-in, net6, on a
+#                        bridge of its own (not B, not CB; --capture-bridge
+#                        must be given too). net6 is the first NIC Proxmox
+#                        puts on the guest's second PCI bus, so the two
+#                        capture NICs differ in bus as the R770's two quads
+#                        differ in slot. Left out, the template has net0 and
+#                        net1 only, as before
+#
+#   capture-bridge makes a host-only bridge for a capture stand-in to sit on:
+#   no physical port, NO address on this host (so nothing is routed or
+#   answered), and ageing time 0, so the bridge learns nothing and every frame
+#   put onto it reaches every port, as a tap or mirror port would deliver it.
+#   One run per bridge; never part of all.
+#
 #   --memory MIB         template default 16384; staging-vm: required
 #   --cores N            template default 8; staging-vm: required
 #   --name NAME          default r770-e2e-template (staging-vm: r770-staging)
@@ -100,7 +117,7 @@ set -uo pipefail
 # shellcheck source=../scripts/lib/common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../scripts/lib/common.sh"
 
-NODE=""; BRIDGE=""; BRIDGE_CIDR=""; CAP_BRIDGE=""; PUBKEY=""; SSHKEYS=""
+NODE=""; BRIDGE=""; BRIDGE_CIDR=""; CAP_BRIDGE=""; CAP_BRIDGE2=""; PUBKEY=""; SSHKEYS=""
 TEMPLATE=""; STORAGE=""; SNIP_STORAGE=""; IMAGE=""; ROOT_SIZE=""; DATA_SIZE=""
 MEMORY=""; CORES=""; NAME=""      # template defaults are filled after parsing; staging-vm has none
 VMID=""; DISK_SIZE=""; GUEST_USER=""; IP=""; GW=""
@@ -367,6 +384,69 @@ cmd_bridge() {
     footer "bridge"
 }
 
+# ── capture bridge ──────────────────────────────────────────────────────────
+cb_stanza() {
+    printf '# r770-proxmox-prep.sh: host-only bridge for one capture stand-in.\n'
+    printf '# No physical port and no address; ageing 0, so it floods every frame like a tap.\n'
+    printf 'auto %s\niface %s inet manual\n\tbridge-ports none\n\tbridge-stp off\n\tbridge-fd 0\n\tbridge-ageing 0\n' "$BRIDGE" "$BRIDGE"
+    printf '\tpost-up sysctl -qw net/ipv4/conf/%s/forwarding=0\n\tpost-up sysctl -qw net/ipv6/conf/%s/disable_ipv6=1\n' \
+        "$BRIDGE" "$BRIDGE"
+}
+cb_proposed() { printf 'write %s:\n' "$BR_FILE"; cb_stanza | sed 's/^/  /'; printf 'ifup %s\n' "$BRIDGE"; }
+cb_check() {  # what makes the bridge a tap and nothing else: no address, no learning, nothing forwarded
+    local a age v4 f6
+    a=$(ip -4 -o addr show dev "$BRIDGE" 2>/dev/null | awk '{ print $4 }' | head -1)
+    if [ -z "$a" ]; then pass "$BRIDGE: no address on this host"
+    else fail "$BRIDGE: carries $a — a capture bridge has no address; remove it from $BRIDGE's stanza, then ifdown $BRIDGE && ifup $BRIDGE"; fi
+    age=$(cat "$(p "/sys/class/net/$BRIDGE/bridge/ageing_time")" 2>/dev/null) || age="?"
+    if [ "$age" = "0" ]; then pass "$BRIDGE: ageing time 0 — every frame reaches every port"
+    else fail "$BRIDGE: ageing time is $age, not 0 — the bridge would learn addresses and stop flooding; keep 'bridge-ageing 0' in its stanza (ip link set $BRIDGE type bridge ageing_time 0)"; fi
+    v4=$(cat "$(p "/proc/sys/net/ipv4/conf/$BRIDGE/forwarding")" 2>/dev/null) || v4="?"
+    if [ "$v4" = "0" ]; then pass "$BRIDGE: IPv4 forwarding is off"
+    else fail "$BRIDGE: IPv4 forwarding reads '$v4', not 0 — sysctl -w net/ipv4/conf/$BRIDGE/forwarding=0, and keep the post-up line in its stanza"; fi
+    f6="$(p "/proc/sys/net/ipv6/conf/$BRIDGE/disable_ipv6")"
+    if [ ! -e "$f6" ] || [ "$(cat "$f6" 2>/dev/null)" = "1" ]; then pass "$BRIDGE: no IPv6 on it"
+    else fail "$BRIDGE has IPv6 on — sysctl -w net/ipv6/conf/$BRIDGE/disable_ipv6=1, and keep the post-up line in its stanza"; fi
+}
+cmd_capture_bridge() {
+    local st
+    banner "capture-bridge — host-only $BRIDGE, no address, flooding"
+    on_node
+    BR_FILE="$(p /etc/network/interfaces.d)/$BRIDGE"
+    st=$(bridge_state "$BRIDGE")
+    case "$st" in
+        HOSTONLY)
+            pass "bridge $BRIDGE exists with no physical port (host-only) — not changed"
+            cb_check; footer "capture-bridge" ;;
+        PHYSICAL:*)
+            fail "bridge $BRIDGE has physical port(s) ${st#PHYSICAL:} — not host-only; name a new bridge (this script never removes a port from a live one)"
+            footer "capture-bridge" ;;
+        NOTBRIDGE) die "$BRIDGE exists and is not a bridge — name another" ;;
+    esac
+    grep -qE '^[[:space:]]*source(-directory)?[[:space:]]+/etc/network/interfaces\.d' "$(p /etc/network/interfaces)" 2>/dev/null \
+        || die "/etc/network/interfaces does not source /etc/network/interfaces.d — add 'source /etc/network/interfaces.d/*' to it first"
+    grep -qE "^[[:space:]]*(auto|iface)[[:space:]]+${BRIDGE}([[:space:]]|\$)" "$(p /etc/network/interfaces)" 2>/dev/null \
+        && die "/etc/network/interfaces already defines $BRIDGE but it is not up — fix that stanza by hand; this script never edits it"
+    [ -e "$BR_FILE" ] && die "$BR_FILE exists but $BRIDGE is not up — read it, then ifup $BRIDGE or remove it; not overwritten"
+    pass "/etc/network/interfaces sources interfaces.d; $BRIDGE is defined nowhere yet"
+    gate "host-only capture bridge $BRIDGE" br_current cb_proposed \
+        "ifdown $BRIDGE && rm $BR_FILE — only once no guest uses it (grep -lE 'bridge=$BRIDGE(,|\$)' /etc/pve/qemu-server/*.conf /etc/pve/lxc/*.conf)"
+    if [ "$DRY" = "1" ]; then
+        echo "DRY-RUN: write $BR_FILE"
+    else
+        { mkdir -p "$(dirname "$BR_FILE")" && cb_stanza > "$BR_FILE"; } || die "cannot write $BR_FILE"
+        pass "$BR_FILE written"
+    fi
+    run ifup "$BRIDGE" || die "ifup $BRIDGE failed — read the line above; rollback: rm $BR_FILE"
+    if [ "$DRY" = "1" ]; then
+        skip "dry run: $BRIDGE is checked once it is up"
+    else
+        check_hostonly "$BRIDGE" "after ifup" || true
+        cb_check
+    fi
+    footer "capture-bridge"
+}
+
 # ── key ─────────────────────────────────────────────────────────────────────
 key_current()  { printf '%s: absent\n' "$SSHKEYS"; }
 key_proposed() { printf 'install -m 0644 %s %s\n  (%s)\n' "$PUBKEY" "$SSHKEYS" "$(ssh-keygen -l -f "$PUBKEY" 2>/dev/null)"; }
@@ -491,6 +571,7 @@ tp_proposed() {
         printf 'write %s (vendor cloud-config: nine LVs on the disk with serial %s, at each clone'"'"'s first boot)\n' "$SNIP_PATH" "$DATA_SERIAL"
     fi
     echo "qm create $TEMPLATE --name $NAME --description $TPL_DESC --ostype l26 --memory $MEMORY --balloon 0 --cores $CORES --cpu host --scsihw virtio-scsi-single --net0 virtio,bridge=$BRIDGE --net1 virtio,bridge=$CAP_BRIDGE --serial0 socket --vga serial0 --agent enabled=0 --ciupgrade 0"
+    [ -z "$CAP_BRIDGE2" ] || echo "qm set $TEMPLATE --net6 virtio,bridge=$CAP_BRIDGE2"
     echo "qm set $TEMPLATE --scsi0 $STORAGE:0,import-from=$IMAGE"
     echo "qm disk resize $TEMPLATE scsi0 ${ROOT_SIZE}G"
     echo "qm set $TEMPLATE --scsi1 $STORAGE:$DATA_SIZE,serial=$DATA_SERIAL"
@@ -560,6 +641,7 @@ cmd_template() {
     need_cloud_image
     check_hostonly "$BRIDGE" "net0 (management)"
     check_hostonly "$CAP_BRIDGE" "net1 (capture stand-in)"
+    [ -z "$CAP_BRIDGE2" ] || check_hostonly "$CAP_BRIDGE2" "net6 (second capture stand-in)"
     [ "$FAILED" -eq 0 ] || { note "nothing was created"; footer "template"; }
     [ "$ROOT_SIZE" -ge 16 ] || die "--root-size $ROOT_SIZE GB is too small for Ubuntu plus the kit (16 at least)"
     [ "$LAYOUT_KIND" = "r770" ] || [ "$DATA_SIZE" -ge "$REHEARSED_DATA_GB" ] \
@@ -579,6 +661,9 @@ cmd_template() {
         --cores "$CORES" --cpu host --scsihw virtio-scsi-single --net0 "virtio,bridge=$BRIDGE" \
         --net1 "virtio,bridge=$CAP_BRIDGE" --serial0 socket --vga serial0 --agent enabled=0 --ciupgrade 0 \
         || die "qm create failed — if VM $TEMPLATE now exists: $rb"
+    if [ -n "$CAP_BRIDGE2" ]; then
+        run qm set "$TEMPLATE" --net6 "virtio,bridge=$CAP_BRIDGE2" || die "adding the second capture NIC failed — rollback: $rb"
+    fi
     run qm set "$TEMPLATE" --scsi0 "$STORAGE:0,import-from=$IMAGE" || die "importing the image failed — rollback: $rb"
     run qm disk resize "$TEMPLATE" scsi0 "${ROOT_SIZE}G" || die "growing the root disk failed — rollback: $rb"
     run qm set "$TEMPLATE" --scsi1 "$STORAGE:$DATA_SIZE,serial=$DATA_SERIAL" || die "adding the data disk failed — rollback: $rb"
@@ -594,6 +679,11 @@ cmd_template() {
     if printf '%s\n' "$cfg" | grep -q "^${MEDIA_SLOT}:"; then fail "$MEDIA_SLOT is in use"; else pass "$MEDIA_SLOT is free for the media disk"; fi
     if printf '%s\n' "$cfg" | grep -q '^ipconfig1:'; then fail "net1 has an ipconfig — the capture stand-in must get no address"
     else pass "net1 (capture stand-in) has no ipconfig: no address"; fi
+    if [ -n "$CAP_BRIDGE2" ]; then
+        if ! printf '%s\n' "$cfg" | grep -qE "^net6: .*bridge=${CAP_BRIDGE2//./\\.}(,|\$)"; then fail "net6 is not on $CAP_BRIDGE2 in VM $TEMPLATE's config"
+        elif printf '%s\n' "$cfg" | grep -q '^ipconfig6:'; then fail "net6 has an ipconfig — a capture stand-in must get no address"
+        else pass "net6 (second capture stand-in) is on $CAP_BRIDGE2 and has no ipconfig: no address"; fi
+    fi
     if printf '%s\n' "$cfg" | grep -q '^ciupgrade: 0'; then pass "cloud-init package upgrade is off: a clone never tries apt against the internet"
     else fail "cloud-init package upgrade is on (ciupgrade) in VM $TEMPLATE"; fi
     note "next: provision ONE clone with r770-proxmox-e2e.sh, run r770-install.sh discover in it, and fill install.conf from its output"
@@ -711,6 +801,7 @@ while [ $# -gt 0 ]; do
         --bridge)           BRIDGE="${2:-}"; shift ;;
         --bridge-cidr)      BRIDGE_CIDR="${2:-}"; shift ;;
         --capture-bridge)   CAP_BRIDGE="${2:-}"; shift ;;
+        --capture-bridge2)  CAP_BRIDGE2="${2:-}"; shift ;;
         --pubkey)           PUBKEY="${2:-}"; shift ;;
         --sshkeys)          SSHKEYS="${2:-}"; shift ;;
         --template-vmid)    TEMPLATE="${2:-}"; shift ;;
@@ -740,6 +831,7 @@ SELF="r770-proxmox-prep"
 valid --node "$NODE" '^[A-Za-z0-9][A-Za-z0-9.-]*$'
 valid --bridge "$BRIDGE" '^[A-Za-z][A-Za-z0-9_.-]{0,14}$'
 valid --capture-bridge "$CAP_BRIDGE" '^[A-Za-z][A-Za-z0-9_.-]{0,14}$'
+valid --capture-bridge2 "$CAP_BRIDGE2" '^[A-Za-z][A-Za-z0-9_.-]{0,14}$'
 valid --bridge-cidr "$BRIDGE_CIDR" '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$'; valid_ipv4 --bridge-cidr "$BRIDGE_CIDR"
 [ -z "$BRIDGE_CIDR" ] || { [ "$((10#${BRIDGE_CIDR#*/}))" -ge 16 ] && [ "$((10#${BRIDGE_CIDR#*/}))" -le 30 ]; } \
     || die "--bridge-cidr '$BRIDGE_CIDR' is not acceptable (a lab subnet is /16 to /30: room for the guests, and few enough ssh Host patterns)"
@@ -760,10 +852,17 @@ valid --guest-user "$GUEST_USER" '^[a-z_][a-z0-9_-]{0,31}$'
 [ "$IP" = "dhcp" ] || { valid --ip "$IP" '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$'; valid_ipv4 --ip "$IP"; }
 valid --gw "$GW" '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; valid_ipv4 --gw "$GW"
 case "$LAYOUT_KIND" in rehearsed|r770) ;; *) die "--layout '$LAYOUT_KIND' is not acceptable (rehearsed or r770)" ;; esac
-case "$SUB" in bridge|key|template|all|staging-vm) ;; *) die "unknown subcommand: $SUB (try --help)" ;; esac
+case "$SUB" in bridge|capture-bridge|key|template|all|staging-vm) ;; *) die "unknown subcommand: $SUB (try --help)" ;; esac
 [ "$LAYOUT_SET" = 0 ] || case "$SUB" in template|all) ;; *) die "--layout is for template (and all), not $SUB" ;; esac
 need_arg --node "$NODE"
-case "$SUB" in bridge|template|all|staging-vm) need_arg --bridge "$BRIDGE" ;; esac
+case "$SUB" in bridge|capture-bridge|template|all|staging-vm) need_arg --bridge "$BRIDGE" ;; esac
+case "$SUB" in capture-bridge) [ -z "$BRIDGE_CIDR" ] || die "--bridge-cidr is not for capture-bridge: a capture bridge has no address on this host" ;; esac
+if [ -n "$CAP_BRIDGE2" ]; then
+    case "$SUB" in template|all) ;; *) die "--capture-bridge2 is for template (and all), not $SUB" ;; esac
+    [ -n "$CAP_BRIDGE" ] || die "--capture-bridge2 needs --capture-bridge too: each capture stand-in sits on a bridge of its own"
+    { [ "$CAP_BRIDGE2" != "$CAP_BRIDGE" ] && [ "$CAP_BRIDGE2" != "$BRIDGE" ]; } \
+        || die "--capture-bridge2 '$CAP_BRIDGE2' must be its own bridge, not --bridge or --capture-bridge"
+fi
 case "$SUB" in bridge|all) need_arg --bridge-cidr "$BRIDGE_CIDR" ;; esac
 case "$SUB" in key|all) need_arg --pubkey "$PUBKEY"; need_arg --sshkeys "$SSHKEYS" ;; esac
 case "$SUB" in template|all)
