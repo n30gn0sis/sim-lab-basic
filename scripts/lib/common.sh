@@ -374,6 +374,15 @@ secret_read() {
     head -1 "$f"
 }
 
+# offloads_on <if> — "<n> <fixed>": how many capture-hostile offloads ethtool
+# still reports on, and 1 when rx-gro-hw is on but fixed (the NIC cannot turn
+# hardware receive merging off: noted, never counted). Needs ethtool.
+offloads_on() {
+    local k; k=$(ethtool -k "$1" 2>/dev/null | grep -E '^(generic-receive-offload|large-receive-offload|tcp-segmentation-offload|rx-gro-hw):' | grep ': on' || true)
+    printf '%s %s' "$(printf '%s' "$k" | grep -v '^rx-gro-hw: on \[fixed\]' | grep -c . || true)" \
+                   "$(printf '%s' "$k" | grep -c '^rx-gro-hw: on \[fixed\]' || true)"
+}
+
 # ── network ──────────────────────────────────────────────────────────────────
 # net_is_physical <ifname> [depth] — 0 if the interface is backed by hardware:
 # it has a sysfs `device` link, or one of its lower devices (a VLAN's parent,

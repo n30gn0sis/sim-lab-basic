@@ -16,6 +16,8 @@
 #   --allow-vm --lab-bridge BR                  boot and destroy a throwaway VM
 #   --allow-wan                                 (not automated: impair with r770-wan.sh, measure by hand)
 #   --feed IF --pcap FILE                       tcpreplay a reference PCAP into a feed
+#   --capture-marker "CIDR ..."                 address ranges that must show in Malcolm, in Arkime's
+#   --marker-since EPOCH                        own sessions and in Zeek's (default: the last hour)
 #   --out DIR                                   where the report lands
 #
 #   0  every executed check passed · 2  warnings · 1  at least one FAIL
@@ -29,10 +31,13 @@ set -uo pipefail
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/malcolm-api.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/malcolm-api.sh"
 
 ALL_AREAS="host cpu-ram storage network virtualization gns3 wan capture backup airgap portal"
 AREAS=""; EXPECT_THREADS=""; EXPECT_RAM=""; MGMT_IF=""; CAPTURE_IFS=""; MGMT_CIDR=""; MGMT_PEER=""
-ALLOW_VM=0; LAB_BRIDGE=""; ALLOW_WAN=0; FEED=""; PCAP=""; OUT=""
+ALLOW_VM=0; LAB_BRIDGE=""; ALLOW_WAN=0; FEED=""; PCAP=""; OUT=""; MARKERS=""; MARKER_SINCE=""
 LVS="/var/lib/docker /data/pcap /data/index /data/staging /srv/vms /srv/gns3 /srv/work /srv/backup"
 SANS="malcolm.lab gns3.lab docs.lab"
 MALCOLM_HOME="${MALCOLM_HOME:-/opt/malcolm}"
@@ -216,7 +221,7 @@ area_network() {
     area_network_mgmt_peer
     area_network_lab
     if [ -z "$CAPTURE_IFS" ]; then row "capture" "no address, no master, promisc, offloads off" "no --capture-ifs given" SKIP "interfaces are never guessed"; return; fi
-    local i addrs link offl master ifs=()
+    local i addrs link offl fixed master ifs=()
     read -ra ifs <<< "$CAPTURE_IFS"
     for i in "${ifs[@]}"; do
         addrs=$(ip -o addr show "$i" 2>/dev/null | grep -E ' inet6? ' | grep -v 'scope link' | grep -c . || true)
@@ -227,10 +232,34 @@ area_network() {
         link=$(ip -o link show "$i" 2>/dev/null | head -1)
         if printf '%s' "$link" | grep -q PROMISC; then row "capture $i promisc" "PROMISC" "PROMISC" PASS "ip -o link show $i"; else row "capture $i promisc" "PROMISC" "not promiscuous" FAIL "ip -o link show $i"; diag "capture $i promisc" "not promiscuous: capture-port prep has not run on this port"; fi
         if command -v ethtool >/dev/null 2>&1; then
-            offl=$(ethtool -k "$i" 2>/dev/null | grep -E '^(generic-receive-offload|large-receive-offload|tcp-segmentation-offload):' | grep -c ': on' || true)
-            if [ "$offl" -eq 0 ]; then row "capture $i offloads" "gro/lro/tso off" "off" PASS "ethtool -k $i"; else row "capture $i offloads" "gro/lro/tso off" "$offl still on" FAIL "ethtool -k $i"; diag "capture $i offloads" "offloads merge packets before capture sees them — capture-port prep turns them off; on lab_mirror0, r770-gns3-deploy.sh labnet does (05-lab_mirror0.link + ethtool -K)"; fi
-        else row "capture $i offloads" "gro/lro/tso off" "ethtool not installed" SKIP "package not installed yet"; fi
+            read -r offl fixed <<< "$(offloads_on "$i")"
+            if [ "$offl" -eq 0 ] && [ "$fixed" -eq 0 ]; then row "capture $i offloads" "gro/lro/tso/rx-gro-hw off" "off" PASS "ethtool -k $i"
+            elif [ "$offl" -eq 0 ]; then row "capture $i offloads" "gro/lro/tso/rx-gro-hw off" "off (rx-gro-hw fixed on)" PASS "ethtool -k $i"
+            else row "capture $i offloads" "gro/lro/tso/rx-gro-hw off" "$offl still on" FAIL "ethtool -k $i"; diag "capture $i offloads" "offloads merge packets before capture sees them — capture-port prep turns them off; on lab_mirror0, r770-gns3-deploy.sh labnet does (05-lab_mirror0.link + ethtool -K)"; fi
+        else row "capture $i offloads" "gro/lro/tso/rx-gro-hw off" "ethtool not installed" SKIP "package not installed yet"; fi
+        capture_port_rows "$i"
     done
+}
+
+# capture_port_rows <if> — what only a prepared PHYSICAL port has: the files
+# that make it the same after a reboot, and the NIC's own receive counters.
+# lab_mirror0 is labnet's (its own file and proof); a name with no hardware
+# behind it gets no rows here.
+capture_port_rows() {
+    local i=$1 st rx drop miss lost tot pct nf
+    [ "$i" != "lab_mirror0" ] && net_is_physical "$i" || return 0
+    nf="$(p /etc/systemd/network)/05-capture-$i.network"
+    if [ ! -e "$nf" ]; then row "capture $i persistence" "networkd file and offload unit" "no 05-capture-$i.network" FAIL "ls /etc/systemd/network"; diag "capture $i persistence" "the port is not prepared to survive a reboot — r770-capture-ports.sh apply --capture-ifs \"$i\" writes the file and enables the unit"
+    elif ! systemctl is-enabled --quiet "r770-capture-offloads@$i.service" 2>/dev/null; then row "capture $i persistence" "networkd file and offload unit" "r770-capture-offloads@$i.service not enabled" FAIL "systemctl is-enabled r770-capture-offloads@$i.service"; diag "capture $i persistence" "offloads would come back on at the next boot — r770-capture-ports.sh apply --capture-ifs \"$i\" enables the unit"
+    else row "capture $i persistence" "networkd file and offload unit" "file and unit in place" PASS "ls /etc/systemd/network; systemctl is-enabled r770-capture-offloads@$i.service"; fi
+    st="$(p /sys/class/net)/$i/statistics"
+    rx=$(cat "$st/rx_packets" 2>/dev/null || true); drop=$(cat "$st/rx_dropped" 2>/dev/null || echo 0); miss=$(cat "$st/rx_missed_errors" 2>/dev/null || echo 0)
+    case "$rx$drop$miss" in ''|*[!0-9]*) row "capture $i drops" "< 0.5 % lost" "no counters" SKIP "cat /sys/class/net/$i/statistics/rx_packets"; return 0 ;; esac
+    lost=$((drop + miss)); tot=$((rx + lost))
+    if [ "$tot" -eq 0 ]; then row "capture $i drops" "< 0.5 % lost" "nothing received yet" SKIP "no carrier or no traffic since boot"; return 0; fi
+    pct=$(awk -v l="$lost" -v t="$tot" 'BEGIN{printf "%.2f", 100 * l / t}')
+    if [ $((lost * 200)) -lt "$tot" ]; then row "capture $i drops" "< 0.5 % lost" "$lost of $tot lost ($pct %)" PASS "rx_dropped + rx_missed_errors against rx_packets, since boot"
+    else row "capture $i drops" "< 0.5 % lost" "$lost of $tot lost ($pct %)" FAIL "rx_dropped + rx_missed_errors against rx_packets, since boot"; diag "capture $i drops" "the NIC or the kernel dropped frames before capture saw them — ethtool -S $i for which counter, then the ring size (ethtool -g $i) before any other tuning"; fi
 }
 
 # ── virtualization ───────────────────────────────────────────────────────────
@@ -278,6 +307,24 @@ area_wan() {
     row "impairment" "+40 ms then baseline" "not automated by this suite" SKIP "impair with r770-wan.sh and measure by hand"
 }
 
+# capture_markers — each --capture-marker range, found in Malcolm twice: in the
+# sessions Arkime built from the PCAP and in the ones Zeek logged. Read-only.
+capture_markers() {
+    if [ -z "$MARKERS" ]; then row "marker" "ranges found in Arkime and Zeek" "no --capture-marker given" SKIP "ranges are never guessed"; return 0; fi
+    if [ ! -s "$(p "$MALCOLM_SECRET_FILE")" ]; then row "marker" "ranges found in Arkime and Zeek" "no Malcolm admin secret on this box" SKIP "$MALCOLM_SECRET_FILE"; return 0; fi
+    local m who n now since; now=$(date +%s); since=${MARKER_SINCE:-$((now - 3600))}
+    osd_auth_file
+    for m in $MARKERS; do
+        for who in arkime zeek; do
+            if n=$(arkime_count "ip == $m && event.provider == $who" "$since" "$now"); then
+                if [ "$n" -gt 0 ]; then row "marker $m $who" "> 0 sessions" "$n session(s)" PASS "Arkime: ip == $m && event.provider == $who"
+                else row "marker $m $who" "> 0 sessions" "0 session(s)" FAIL "Arkime: ip == $m && event.provider == $who"; diag "marker $m $who" "nothing in that range since $since — Arkime indexes a PCAP file only once it closes, so wait out the PCAP rotation (PCAP_ROTATE_MINUTES in config/pcap-capture.env) before reading this as loss; then tcpdump on the capture port"; fi
+            else row "marker $m $who" "> 0 sessions" "no count (HTTP $n)" FAIL "GET /arkime/api/sessions"; diag "marker $m $who" "Arkime's session API did not answer with a count — is Malcolm up behind 127.0.0.1:8443 (r770-malcolm-deploy.sh health)"; fi
+        done
+    done
+    osd_cleanup
+}
+
 # ── capture ──────────────────────────────────────────────────────────────────
 area_capture() {
     AREA=capture
@@ -293,6 +340,7 @@ area_capture() {
     elif grep -qx 'ZEEK_DISABLE_STATS=true' "$(p "$MALCOLM_HOME")/malcolm/config/zeek-live.env" 2>/dev/null; then
         row "zeek capture_loss" "< 0.5 %" "stats off (ZEEK_DISABLE_STATS=true in config/zeek-live.env)" SKIP "r770-malcolm-deploy.sh configure --capture-ifs ... turns them on"
     else row "zeek capture_loss" "< 0.5 %" "no capture_loss log yet" SKIP "Malcolm not running or no traffic seen"; fi
+    capture_markers
     if [ -z "$FEED" ] || [ -z "$PCAP" ]; then row "tcpreplay" "packets replayed == packets indexed" "not opted in (--feed IF --pcap FILE)" SKIP "injects traffic"; return; fi
     command -v tcpreplay >/dev/null 2>&1 || { row "tcpreplay" "replayed == indexed" "tcpreplay not installed" SKIP "package not installed yet"; return; }
     [ -r "$PCAP" ] || { row "tcpreplay" "replayed == indexed" "$PCAP unreadable" SKIP "reference PCAP"; return; }
@@ -418,6 +466,8 @@ while [ $# -gt 0 ]; do
         --allow-wan)      ALLOW_WAN=1 ;;
         --feed)           FEED="${2:-}"; shift ;;
         --pcap)           PCAP="${2:-}"; shift ;;
+        --capture-marker) MARKERS="${2:-}"; shift ;;
+        --marker-since)   MARKER_SINCE="${2:-}"; shift ;;
         --out)            OUT="${2:-}"; shift ;;
         -h|--help)        usage ;;
         *)                common_flag "$1" || die "unknown option: $1 (try --help)" ;;
@@ -425,6 +475,8 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -z "$MGMT_PEER" ] || { [[ $MGMT_PEER =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ $MGMT_PEER =~ ^[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$ ]]; } || die "--mgmt-peer must be an IPv4 or IPv6 address"
+for m in $MARKERS; do [[ $m =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] || die "--capture-marker takes IPv4 CIDRs, space-separated (got '$m')"; done
+case "$MARKER_SINCE" in *[!0-9]*) die "--marker-since takes epoch seconds (got '$MARKER_SINCE')" ;; esac
 [ -n "$AREAS" ] || AREAS="$ALL_AREAS"
 for a in $AREAS; do case " $ALL_AREAS " in *" $a "*) ;; *) die "unknown area: $a (--list shows them)" ;; esac; done
 kit_init "r770-validate"

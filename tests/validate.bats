@@ -496,3 +496,105 @@ portal_box() {
     [ "$status" -eq 0 ]
     [[ "$output" == *"SKIP  portal/vhost docs.lab via DNS: 127.0.0.1, loopback"* ]]
 }
+
+# ── capture ports: rx-gro-hw, persistence, counters, markers (map #72) ───────
+phys_cap() {  # a prepared physical capture port cap0 under ROOT
+    fake_lab_sys
+    mkdir -p "$ROOT/sys/class/net/cap0/device" "$ROOT/sys/class/net/cap0/statistics" "$ROOT/etc/systemd/network"
+    stub ip 'case "$*" in *"link show"*) echo "3: x: <PROMISC,UP>";; esac; exit 0'
+    stub ethtool 'printf "tcp-segmentation-offload: off\ngeneric-receive-offload: off\nlarge-receive-offload: off [fixed]\nrx-gro-hw: %s\n" "${GROHW:-off}"'
+    : > "$ROOT/etc/systemd/network/05-capture-cap0.network"
+    stub systemctl 'case "$*" in "is-enabled --quiet r770-capture-offloads@cap0.service") exit "${UNIT_RC:-0}";; "is-active ssh") echo active;; *) echo inactive;; esac'
+    printf '%s\n' "${RX:-0}" > "$ROOT/sys/class/net/cap0/statistics/rx_packets"
+    printf '%s\n' "${DROP:-0}" > "$ROOT/sys/class/net/cap0/statistics/rx_dropped"
+    printf '%s\n' "${MISS:-0}" > "$ROOT/sys/class/net/cap0/statistics/rx_missed_errors"
+}
+
+@test "capture offloads: rx-gro-hw on is a FAIL, fixed on is not" {
+    phys_cap
+    GROHW=on run validate --area network --capture-ifs cap0
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  network/capture cap0 offloads: 1 still on"* ]]
+    GROHW="on [fixed]" run validate --area network --capture-ifs cap0
+    echo "$output"
+    [[ "$output" == *"PASS  network/capture cap0 offloads: off (rx-gro-hw fixed on)"* ]]
+}
+
+@test "capture persistence: a physical port needs its networkd file and its enabled offload unit; lab_mirror0 gets no such row" {
+    phys_cap
+    run validate --area network --capture-ifs "cap0 lab_mirror0"
+    echo "$output"
+    [[ "$output" == *"PASS  network/capture cap0 persistence: file and unit in place"* ]]
+    [[ "$output" != *"capture lab_mirror0 persistence"* ]]
+    rm "$ROOT/etc/systemd/network/05-capture-cap0.network"
+    run validate --area network --capture-ifs cap0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  network/capture cap0 persistence: no 05-capture-cap0.network"* ]]
+    phys_cap
+    UNIT_RC=1 run validate --area network --capture-ifs cap0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  network/capture cap0 persistence: r770-capture-offloads@cap0.service not enabled"* ]]
+}
+
+@test "capture counters: nothing received is a SKIP, under 0.5 % lost a PASS, 0.5 % or more a FAIL" {
+    phys_cap
+    run validate --area network --capture-ifs cap0
+    echo "$output"
+    [[ "$output" == *"SKIP  network/capture cap0 drops: nothing received yet"* ]]
+    RX=59800 DROP=100 MISS=100 phys_cap
+    run validate --area network --capture-ifs cap0
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PASS  network/capture cap0 drops: 200 of 60000 lost (0.33 %)"* ]]
+    RX=59700 DROP=300 MISS=0 phys_cap
+    run validate --area network --capture-ifs cap0
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  network/capture cap0 drops: 300 of 60000 lost (0.50 %)"* ]]
+}
+
+marker_env() {
+    mkdir -p "$ROOT/etc/lab/secrets"; echo pw > "$ROOT/etc/lab/secrets/malcolm-admin.pw"
+    stub curl 'echo "curl $*" >> "$STUB_LOG"
+case "$*" in
+  *"198.51.100.0/24 && event.provider == zeek"*) printf "{\"recordsFiltered\":%s}\n200" "${ZEEK_N:-4}" ;;
+  *"203.0.113.0/24"*)                            printf "nope\n502" ;;
+  *"expression="*)                               printf "{\"recordsFiltered\":9}\n200" ;;
+esac'
+}
+
+@test "capture markers: not asked for is a SKIP; never guessed" {
+    run validate --area capture
+    [[ "$output" == *"SKIP  capture/marker: no --capture-marker given"* ]]
+}
+
+@test "capture markers: each range must show in Arkime's own sessions and in Zeek's, since --marker-since" {
+    marker_env
+    run validate --area capture --capture-marker "198.51.100.0/24" --marker-since 1700000000
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PASS  capture/marker 198.51.100.0/24 arkime: 9 session(s)"* ]]
+    [[ "$output" == *"PASS  capture/marker 198.51.100.0/24 zeek: 4 session(s)"* ]]
+    grep -q 'expression=ip == 198.51.100.0/24 && event.provider == arkime' "$STUB_LOG"
+    grep -q 'startTime=1700000000' "$STUB_LOG"
+    ! grep -q 'pw' "$STUB_LOG"                       # the credential never reaches argv
+}
+
+@test "capture markers: none found is a FAIL naming the rotation wait; an API error is a FAIL with its status" {
+    marker_env
+    ZEEK_N=0 run validate --area capture --capture-marker "198.51.100.0/24 203.0.113.0/24"
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  capture/marker 198.51.100.0/24 zeek: 0 session(s)"* ]]
+    [[ "$output" == *"FAIL  capture/marker 203.0.113.0/24 arkime: no count (HTTP 502)"* ]]
+    run report
+    [[ "$output" == *"PCAP rotation"* ]]
+}
+
+@test "capture markers: a bad range is refused; no admin secret is a SKIP" {
+    run validate --area capture --capture-marker "198.51.100.0"
+    [ "$status" -eq 1 ]; [[ "$output" == *"--capture-marker"* ]]
+    run validate --area capture --capture-marker "198.51.100.0/24"
+    [[ "$output" == *"SKIP  capture/marker: no Malcolm admin secret on this box"* ]]
+}

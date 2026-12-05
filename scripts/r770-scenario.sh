@@ -730,16 +730,6 @@ cmd_record() {
 # on staging VM 9770. date= is never sent: date=-1 means all time. Uses only
 # the Malcolm netrc (scripts/lib/malcolm-api.sh, which sets the EXIT trap), never
 # the GNS3 work dir.
-arkime_count() {  # arkime_count <expression> <start-epoch> <stop-epoch> — the count; non-zero with the HTTP status instead
-    local body code n
-    body=$(arkime_api GET "/api/sessions" -G -w '\n%{http_code}' \
-        --data-urlencode "expression=$1" --data-urlencode "startTime=$2" --data-urlencode "stopTime=$3" \
-        --data-urlencode "bounding=either" --data-urlencode "length=1" 2>/dev/null) || true
-    code=${body##*$'\n'}
-    n=$(printf '%s' "$body" | sed -n 's/.*"recordsFiltered":\([0-9][0-9]*\).*/\1/p' | head -1)
-    if [ -z "$n" ]; then printf '%s' "${code:-none}"; return 1; fi
-    printf '%s' "$n"
-}
 row_bpf() {  # row_bpf <proto> <port> <src> <dst> — the tcpdump filter that shows one row on the mirror
     local p=$1
     [ "$p" = ospf ] && p="proto ospf"

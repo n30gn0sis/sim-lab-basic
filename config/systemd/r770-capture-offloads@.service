@@ -11,6 +11,9 @@ After=sys-subsystem-net-devices-%i.device
 [Service]
 Type=oneshot
 ExecStart=/usr/sbin/ethtool -K %i tso off gso off gro off lro off
+# hardware receive merging, in its own call and allowed to fail: a NIC (or
+# lab_mirror0) without the feature refuses the whole command line
+ExecStart=-/usr/sbin/ethtool -K %i rx-gro-hw off
 
 [Install]
 WantedBy=sys-subsystem-net-devices-%i.device

@@ -217,3 +217,42 @@ netf() { echo "$ROOT/etc/systemd/network/05-capture-$1.network"; }
     run cap apply --help; echo "$output"; [ "$status" -eq 0 ]; [[ "$output" == *"r770-capture-ports.sh apply"* ]]
     [ ! -s "$STUB_LOG" ]
 }
+
+# ── rx-gro-hw: hardware receive merging, off where the NIC allows (map #72) ──
+@test "apply turns rx-gro-hw off in a call of its own, so a NIC without it does not lose the other offloads" {
+    run cap apply --capture-ifs ens2f0
+    echo "$output"
+    [ "$status" -eq 0 ]
+    grep -qx "ethtool -K ens2f0 tso off gso off gro off lro off" "$STUB_LOG"
+    grep -qx "ethtool -K ens2f0 rx-gro-hw off" "$STUB_LOG"
+}
+
+@test "a NIC that refuses the rx-gro-hw change is not a failure by itself: the check decides" {
+    stub ethtool 'echo "ethtool $*" >> "$STUB_LOG"
+[ "$1" = -k ] && printf "tcp-segmentation-offload: off\ngeneric-receive-offload: off\nlarge-receive-offload: off [fixed]\nrx-gro-hw: off [fixed]\n"
+case "$*" in *"rx-gro-hw off") exit 1;; esac; exit 0'
+    run cap apply --capture-ifs ens2f0
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PASS  ens2f0: no address, no master, promiscuous, offloads off"* ]]
+}
+
+@test "status FAILs a port whose rx-gro-hw is still on, and only notes one that reports it fixed on" {
+    cap apply --capture-ifs ens2f0 >/dev/null
+    stub ethtool '[ "$1" = -k ] && printf "tcp-segmentation-offload: off\ngeneric-receive-offload: off\nlarge-receive-offload: off [fixed]\nrx-gro-hw: %s\n" "$GROHW"; exit 0'
+    GROHW=on run cap status --capture-ifs ens2f0
+    echo "$output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  ens2f0: 1 offload(s) still on"* ]]
+    GROHW="on [fixed]" run cap status --capture-ifs ens2f0
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ens2f0: rx-gro-hw is on and fixed"* ]]
+    [[ "$output" == *"PASS  ens2f0: no address, no master, promiscuous, offloads off"* ]]
+}
+
+@test "the boot-time unit turns rx-gro-hw off too, tolerating an interface without it (lab_mirror0 shares the unit)" {
+    u="$BATS_TEST_DIRNAME/../config/systemd/r770-capture-offloads@.service"
+    grep -qx 'ExecStart=/usr/sbin/ethtool -K %i tso off gso off gro off lro off' "$u"
+    grep -qx 'ExecStart=-/usr/sbin/ethtool -K %i rx-gro-hw off' "$u"
+}
