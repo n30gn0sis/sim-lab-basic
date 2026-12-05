@@ -37,6 +37,7 @@ case "$1" in
                   --ide2)  echo "ide2: local-lvm:vm-$id-cloudinit,media=cdrom" >> "$S/vm-$id.conf" ;;
                   --cicustom) echo "cicustom: $a" >> "$S/vm-$id.conf" ;;
                   --ipconfig0) echo "ipconfig0: $a" >> "$S/vm-$id.conf" ;;
+                  --net6) echo "net6: $a" >> "$S/vm-$id.conf" ;;
               esac; prev=$a; done ;;
     template) echo "template: 1" >> "$S/vm-$2.conf" ;;
 esac
@@ -61,7 +62,7 @@ esac'
     stub ip '
 [ "${IP_EMPTY:-0}" = 1 ] && exit 1    # a missing tool or a failing namespace: nothing read
 case "$*" in
-    "-4 -o addr show dev "*) [ -f "$S/br-${!#}" ] && echo "5: ${!#}    inet $(cat "$S/br-${!#}") brd x scope global ${!#}" ; exit 0 ;;
+    "-4 -o addr show dev "*) [ -s "$S/br-${!#}" ] && echo "5: ${!#}    inet $(cat "$S/br-${!#}") brd x scope global ${!#}" ; exit 0 ;;
     "-4 -o addr show")       echo "1: lo    inet 127.0.0.1/8 scope host lo"
                              [ -n "${ADDR_TAKEN:-}" ] && echo "2: vmbr0    inet $ADDR_TAKEN brd x scope global vmbr0" ; exit 0 ;;
     "-4 route show")         [ -n "${ROUTES:-}" ] && printf "%s\n" "$ROUTES" ; exit 0 ;;
@@ -75,6 +76,8 @@ sed -n "s/^[[:space:]]*address //p" "$f" > "$S/br-$1"
 echo 1 > "$KIT_ROOT/proc/sys/net/ipv4/conf/$1/forwarding"; echo 0 > "$KIT_ROOT/proc/sys/net/ipv6/conf/$1/disable_ipv6"
 grep -q "post-up sysctl -qw net/ipv4/conf/$1/forwarding=0" "$f" && [ "${FWD_STUCK:-0}" != 1 ] && echo 0 > "$KIT_ROOT/proc/sys/net/ipv4/conf/$1/forwarding"
 grep -q "post-up sysctl -qw net/ipv6/conf/$1/disable_ipv6=1" "$f" && echo 1 > "$KIT_ROOT/proc/sys/net/ipv6/conf/$1/disable_ipv6"
+echo 30000 > "$KIT_ROOT/sys/class/net/$1/bridge/ageing_time"
+grep -q "bridge-ageing 0" "$f" && [ "${AGEING_STUCK:-0}" != 1 ] && echo 0 > "$KIT_ROOT/sys/class/net/$1/bridge/ageing_time"
 exit 0'
     stub iptables-save '[ "${NAT_READ_FAIL:-0}" = 1 ] && exit 1; echo "-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE"; [ -n "${NAT_RULE:-}" ] && echo "$NAT_RULE"; exit 0'
     stub nft '[ "${NAT_READ_FAIL:-0}" = 1 ] && exit 1; [ -n "${NFT_RULE:-}" ] && echo "$NFT_RULE"; exit 0'
@@ -641,4 +644,80 @@ without() {  # without <flag> — SV minus that flag and its value, into $args
     run prep template "${TP[@]}" --dry-run
     [ "$status" -eq 0 ]
     [[ "$output" == *"qm create 9000 --name r770-e2e-template "*"--memory 16384 "*"--cores 8 "* ]]
+}
+
+# ── capture bridges and the second capture NIC (map #72) ───────────────────
+capbr() {  # an existing capture bridge as capture-bridge leaves it: no address, flooding
+    mkdir -p "$ROOT/sys/class/net/$1/bridge" "$ROOT/proc/sys/net/ipv4/conf/$1" "$ROOT/proc/sys/net/ipv6/conf/$1"
+    echo "${2:-0}" > "$ROOT/sys/class/net/$1/bridge/ageing_time"
+    echo 0 > "$ROOT/proc/sys/net/ipv4/conf/$1/forwarding"; echo 1 > "$ROOT/proc/sys/net/ipv6/conf/$1/disable_ipv6"
+}
+
+@test "capture-bridge writes a host-only bridge with no address that floods like a tap, and brings it up" {
+    run prep capture-bridge --node pve1 --bridge vmbr8
+    echo "$output"; [ "$status" -eq 0 ]
+    f="$ROOT/etc/network/interfaces.d/vmbr8"
+    grep -q '^auto vmbr8$' "$f"; grep -q '^iface vmbr8 inet manual$' "$f"
+    grep -qP '^\tbridge-ports none$' "$f"; grep -qP '^\tbridge-ageing 0$' "$f"
+    ! grep -q 'address' "$f"
+    grep -q '^ifup vmbr8$' "$STUB_LOG"
+    [[ "$output" == *"GATE: host-only capture bridge vmbr8"*"-- rollback --"*"ifdown vmbr8"* ]]
+    [[ "$output" == *"PASS  after ifup: bridge vmbr8 has no physical port"* ]]
+    [[ "$output" == *"PASS  vmbr8: no address on this host"* ]]
+    [[ "$output" == *"PASS  vmbr8: ageing time 0 — every frame reaches every port"* ]]
+    [[ "$output" == *"PASS  vmbr8: IPv4 forwarding is off"* ]]
+}
+
+@test "capture-bridge takes no --bridge-cidr, and stops at its gate when unattended without --yes" {
+    run prep capture-bridge --node pve1 --bridge vmbr8 --bridge-cidr 192.0.2.1/24
+    [ "$status" -eq 1 ]; [[ "$output" == *"--bridge-cidr"*"capture bridge"* ]]
+    KIT_YES="" run prep capture-bridge --node pve1 --bridge vmbr8 --non-interactive
+    [ "$status" -eq 1 ]; [ ! -e "$ROOT/etc/network/interfaces.d/vmbr8" ]
+    run changes; [ "$status" -ne 0 ]
+}
+
+@test "capture-bridge FAILs when the bridge still learns addresses after ifup" {
+    AGEING_STUCK=1 run prep capture-bridge --node pve1 --bridge vmbr8
+    echo "$output"; [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL  vmbr8: ageing time is 30000, not 0"* ]]
+}
+
+@test "capture-bridge leaves an existing one alone, FAILs one with an address or that learns, refuses one with a physical port" {
+    capbr vmbr8
+    run prep capture-bridge --node pve1 --bridge vmbr8
+    echo "$output"; [ "$status" -eq 0 ]
+    [[ "$output" == *"exists with no physical port (host-only) — not changed"* ]]
+    run changes; [ "$status" -ne 0 ]
+    echo "192.0.2.9/24" > "$S/br-vmbr8"
+    run prep capture-bridge --node pve1 --bridge vmbr8
+    [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  vmbr8: carries 192.0.2.9/24"* ]]
+    rm "$S/br-vmbr8"; capbr vmbr8 30000
+    run prep capture-bridge --node pve1 --bridge vmbr8
+    [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  vmbr8: ageing time is 30000, not 0"* ]]
+    run prep capture-bridge --node pve1 --bridge vmbr0
+    [ "$status" -eq 1 ]; [[ "$output" == *"physical port(s) eno1"* ]]
+    run changes; [ "$status" -ne 0 ]
+}
+
+@test "template --capture-bridge2 adds a second capture NIC as net6, on its own bridge, with no address" {
+    hostonly vmbr9; capbr vmbr8; capbr vmbr7
+    run prep template "${TP[@]}" --capture-bridge vmbr8 --capture-bridge2 vmbr7
+    echo "$output"; [ "$status" -eq 0 ]
+    grep -q -- '--net0 virtio,bridge=vmbr9 --net1 virtio,bridge=vmbr8' "$STUB_LOG"
+    grep -q '^qm set 9000 --net6 virtio,bridge=vmbr7$' "$STUB_LOG"
+    [ "$(grep -n '^qm set 9000 --net6' "$STUB_LOG" | cut -d: -f1)" -lt "$(grep -n '^qm template' "$STUB_LOG" | cut -d: -f1)" ]
+    [[ "$output" == *"PASS  net6 (second capture stand-in): bridge vmbr7 has no physical port"* ]]
+    [[ "$output" == *"PASS  net6 (second capture stand-in) is on vmbr7 and has no ipconfig: no address"* ]]
+    [[ "$output" == *"qm set 9000 --net6 virtio,bridge=vmbr7"* ]]      # shown at the gate too
+}
+
+@test "template --capture-bridge2 needs its own bridge: not the management one, not the first capture one, not one with a port" {
+    hostonly vmbr9; capbr vmbr8
+    run prep template "${TP[@]}" --capture-bridge vmbr8 --capture-bridge2 vmbr8
+    [ "$status" -eq 1 ]; [[ "$output" == *"--capture-bridge2"*"its own bridge"* ]]
+    run prep template "${TP[@]}" --capture-bridge2 vmbr8
+    [ "$status" -eq 1 ]; [[ "$output" == *"--capture-bridge2"*"--capture-bridge"* ]]
+    run prep template "${TP[@]}" --capture-bridge vmbr8 --capture-bridge2 vmbr0
+    [ "$status" -eq 1 ]; [[ "$output" == *"FAIL  net6 (second capture stand-in): bridge vmbr0 has physical port(s) eno1"* ]]
+    run changes; [ "$status" -ne 0 ]
 }

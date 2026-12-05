@@ -913,6 +913,22 @@ root disk. A template has one layout for its whole life: to change it, remove
 the template (`qm destroy <T> --purge 1`, with no clone of it still wanted)
 and build it again.
 
+For rehearsing capture on its own ports, give each capture stand-in a bridge
+of its own before building the template:
+
+```bash
+./harness/r770-proxmox-prep.sh capture-bridge --dry-run --node <node> --bridge <capture-bridge-1>
+./harness/r770-proxmox-prep.sh capture-bridge --dry-run --node <node> --bridge <capture-bridge-2>
+# then each without --dry-run, and the template with:
+#   --capture-bridge <capture-bridge-1> --capture-bridge2 <capture-bridge-2>
+```
+
+A capture bridge has no physical port and no address on the host, and its
+ageing time is 0: it learns nothing, so every frame put onto it reaches the
+guest's NIC, as a tap would deliver it. `--capture-bridge2` adds the second
+capture NIC as `net6`, the first NIC Proxmox places on the guest's second PCI
+bus. Not yet run on a Proxmox host.
+
 - [ ] A **template VM** (`template: 1`) of Ubuntu 24.04 with a cloud-init
       drive. It must already carry what the import preflight demands of the
       R770: `/var/lib/docker`, `/data/pcap`, `/data/index`, `/data/staging`,
