@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # r770-capture-ports.sh — make PHYSICAL capture ports ready for Malcolm:
-# silent (no address, no ARP), promiscuous, offloads off, and the same after
+# silent (no address, no ARP), promiscuous, offloads off (rx-gro-hw too,
+# where the NIC lets it be changed), and the same after
 # a reboot.
 #
 #   r770-capture-ports.sh apply  --capture-ifs "<if> [<if> ...]"    (GATED)
@@ -106,7 +107,7 @@ ports_wait() {  # networkctl reload returns before networkd has reconfigured the
     done
 }
 port_assert() {  # port_assert <if> — one PASS, or one FAIL per fault
-    local i=$1 sys bad=0 a flags offl; sys="$(p /sys/class/net)"
+    local i=$1 sys bad=0 a flags offl fixed; sys="$(p /sys/class/net)"
     # strict: configure (capture_json) refuses a capture port with any address, link-local included
     a=$(port_addrs "$i")
     [ "$a" -eq 0 ] || { fail "$i: carries an address (ip -o addr show dev $i)"; bad=1; }
@@ -114,8 +115,9 @@ port_assert() {  # port_assert <if> — one PASS, or one FAIL per fault
     flags=$(cat "$sys/$i/flags" 2>/dev/null || echo 0)
     (( flags & 0x100 )) || { fail "$i: not promiscuous — networkctl status $i"; bad=1; }
     if command -v ethtool >/dev/null 2>&1; then
-        offl=$(ethtool -k "$i" 2>/dev/null | grep -E '^(generic-receive-offload|large-receive-offload|tcp-segmentation-offload):' | grep -c ': on' || true)
+        read -r offl fixed <<< "$(offloads_on "$i")"
         [ "$offl" -eq 0 ] || { fail "$i: $offl offload(s) still on — ethtool -k $i"; bad=1; }
+        [ "$fixed" -eq 0 ] || note "$i: rx-gro-hw is on and fixed — this NIC cannot turn hardware receive merging off"
     else
         skip "$i: offloads unchecked: ethtool not installed"
     fi
@@ -172,6 +174,8 @@ cmd_apply() {
         if command -v ethtool >/dev/null 2>&1; then
             for i in "${PORTS[@]}"; do
                 run ethtool -K "$i" tso off gso off gro off lro off || warn "ethtool -K $i failed — the check below says which offloads are still on"
+                # its own call: a NIC without the feature refuses the whole command line
+                run ethtool -K "$i" rx-gro-hw off || note "$i: rx-gro-hw could not be changed — the check below says whether it is on"
             done
         fi
     fi

@@ -77,3 +77,18 @@ arkime_view_names() {
     case "$body" in *'"data":['*) ;; *) return 1 ;; esac
     printf '%s' "$body" | grep -o '"name":"[^"]*"' | sed 's/^"name":"//; s/"$//' || true
 }
+
+# arkime_count <expression> <start-epoch> <stop-epoch> — sessions matching,
+# over a window (bounding=either: see r770-scenario.sh check). Prints the
+# count; non-zero with the HTTP status instead. Used by r770-scenario.sh check
+# and r770-validate.sh (capture markers).
+arkime_count() {  # arkime_count <expression> <start-epoch> <stop-epoch> — the count; non-zero with the HTTP status instead
+    local body code n
+    body=$(arkime_api GET "/api/sessions" -G -w '\n%{http_code}' \
+        --data-urlencode "expression=$1" --data-urlencode "startTime=$2" --data-urlencode "stopTime=$3" \
+        --data-urlencode "bounding=either" --data-urlencode "length=1" 2>/dev/null) || true
+    code=${body##*$'\n'}
+    n=$(printf '%s' "$body" | sed -n 's/.*"recordsFiltered":\([0-9][0-9]*\).*/\1/p' | head -1)
+    if [ -z "$n" ]; then printf '%s' "${code:-none}"; return 1; fi
+    printf '%s' "$n"
+}
